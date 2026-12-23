@@ -24,6 +24,7 @@ object Settings {
 
     private const val PREFS = "depot.settings"
     private const val KEY_SIGNAL_URL = "signalUrl"
+    private const val KEY_STAY_ONLINE = "stayOnline"
     private const val KEY_TURN_URL = "turnUrl"
     private const val KEY_TURN_USER = "turnUsername"
     private const val KEY_TURN_CREDENTIAL = "turnCredential"
@@ -38,6 +39,17 @@ object Settings {
 
     fun setSignalUrl(context: Context, url: String) {
         prefs(context).edit().putString(KEY_SIGNAL_URL, url.trim()).apply()
+    }
+
+    /**
+     * Whether the user left the terminal on. Only their switching it off
+     * clears this, so it still says "on" after a restart or a kill, which is
+     * how the Depot knows to come back.
+     */
+    fun stayOnline(context: Context): Boolean = prefs(context).getBoolean(KEY_STAY_ONLINE, false)
+
+    fun setStayOnline(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean(KEY_STAY_ONLINE, on).apply()
     }
 
     /**

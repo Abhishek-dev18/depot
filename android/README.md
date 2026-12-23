@@ -80,6 +80,16 @@ cure was toggling the terminal off and on by hand.
 again with exponential backoff up to 30s, clearing `listeningAs` in between
 so the UI stops claiming to be online while it is not.
 
+The service is a `connectedDevice` one. It was `dataSync`, which Android 15
+limits to six hours in a day and then crashes the app for exceeding. If the
+terminal was on, it comes back by itself after a restart, an app update, or
+Android having killed it (`RestartReceiver`, `START_STICKY`, and opening the
+app); only switching it off keeps it off. *Staying online* in the settings leads
+to the battery and autostart switches that some makers' phones need as well.
+
+None of this wakes a phone that has been cut off while asleep. That would take a
+push message, which is not built.
+
 ## Sharing (§5.9)
 
 `GrantStore` holds the folders the user picked with

@@ -35,8 +35,9 @@ class SignalClient(private val url: String) {
     private val announced = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val http = OkHttpClient.Builder()
-        // The server pings every 25s and drops a peer silent for 60s, so
-        // keep the socket demonstrably alive from this end too.
+        // Keeps the carrier's NAT from forgetting the connection, and is how
+        // this end finds out it has died. The Go relay pings too; the
+        // Cloudflare one leaves it to the phone.
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 

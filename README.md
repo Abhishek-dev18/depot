@@ -166,6 +166,7 @@ back on the Client, **Reconnect**. The file arrives verified, with a download li
 depot/
 ├── docs/protocol.md        # the specification — start here
 ├── signal/                 # Go relay server (§7)
+├── cloudflare/             # the same relay plus the web client, on Cloudflare
 ├── web/                    # React + TypeScript client and Depot simulator
 ├── android/                # the Depot — Kotlin + Jetpack Compose app
 ├── turn/ + docker-compose.yml   # optional self-hosted coturn TURN server
@@ -175,6 +176,7 @@ depot/
 | Directory | What it is | Docs |
 |---|---|---|
 | [`signal/`](signal/) | Stateless WebSocket router. Matches peers by pairing session or Depot identity and forwards opaque envelopes. Holds no state across restarts. | [README](signal/README.md) |
+| [`cloudflare/`](cloudflare/) | The relay as a Cloudflare Worker, serving the web client from the same address. The way to run Depot without a server. | [README](cloudflare/README.md) |
 | [`web/`](web/) | The browser Client, plus a Depot simulator that implements the phone's half of the protocol so it can be tested without Android. | [README](web/README.md) |
 | [`android/`](android/) | The Depot itself: pairing by QR, folder grants, an app Inbox, a foreground service that keeps it reachable, and streamed transfers both ways. | — |
 | [`docs/`](docs/) | Protocol specification, design decisions and changelog. | [protocol.md](docs/protocol.md) |
@@ -196,6 +198,7 @@ Client says so explicitly rather than hanging.
 |---|---|
 | Protocol specification | ✅ Complete — pairing, reconnection, transport, revocation, design decisions resolved |
 | Signal relay server (Go) | ✅ Complete — pairing rooms, signed registration, `watch` for instant reconnects, rate limiting, keepalive, race-tested |
+| Relay + web client on Cloudflare | ✅ Built — held to the Go relay's own test suite, plus tests for sleeping and waking |
 | Web client + Depot simulator | ✅ Complete — pairing, mutual reconnection, WebRTC transport, browsing, previews, verified transfer both ways |
 | Android Depot app | ✅ Built — pairing, reconnection, folder grants, app Inbox, large single files, streamed transfer both ways, network preference, foreground service |
 | Client → Depot upload | ✅ Built — §5.10, into the Inbox or a writable folder, bounded by free space rather than memory |

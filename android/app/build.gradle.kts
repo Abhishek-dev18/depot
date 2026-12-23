@@ -42,13 +42,13 @@ val canSignRelease = listOf(
 android {
     namespace = "com.depot.app"
     compileSdk {
-        version = release(35)
+        version = release(36)
     }
 
     defaultConfig {
         applicationId = "com.depot.app"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         // Overridable from CI so a tagged build carries its own version
         // rather than every release calling itself 1.0.
         versionCode = (System.getenv("DEPOT_VERSION_CODE") ?: "1").toInt()

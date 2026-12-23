@@ -25,6 +25,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The version code below counts commits. A shallow checkout has
+          # one, which gave every release the same code.
+          fetch-depth: 0
 
       - name: Work out the version
         id: version
@@ -71,7 +75,9 @@ jobs:
           DEPOT_KEYSTORE_PASSWORD: ${{ secrets.DEPOT_KEYSTORE_PASSWORD }}
           DEPOT_KEY_ALIAS: ${{ secrets.DEPOT_KEY_ALIAS }}
           DEPOT_KEY_PASSWORD: ${{ secrets.DEPOT_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon assembleRelease
+        # The APK is what people install by hand; the bundle is the only
+        # thing Google Play accepts.
+        run: ./gradlew --no-daemon assembleRelease bundleRelease
 
       - name: Name it after its version
         id: artifact
@@ -83,6 +89,9 @@ jobs:
           mv "$src" "$out"
           sha256sum "$out" > "$out.sha256"
           echo "path=$out" >> "$GITHUB_OUTPUT"
+          bundle="depot-${{ steps.version.outputs.name }}${suffix}.aab"
+          mv "$(find android/app/build/outputs/bundle/release -name '*.aab' | head -1)" "$bundle"
+          echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
 
       - name: Publish
         uses: softprops/action-gh-release@v2
@@ -90,6 +99,7 @@ jobs:
           files: |
             ${{ steps.artifact.outputs.path }}
             ${{ steps.artifact.outputs.path }}.sha256
+            ${{ steps.artifact.outputs.bundle }}
           draft: true
           generate_release_notes: true
           body: |
