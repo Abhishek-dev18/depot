@@ -20,7 +20,7 @@
  * Screenshots land in /tmp. Not part of `npm test`: it wants two servers
  * and a real browser, which is a different kind of slow.
  */
-import { writeFileSync } from 'node:fs'
+import { statSync, writeFileSync } from 'node:fs'
 import { launchChromium } from './browser.mjs'
 
 const BASE = 'http://localhost:4173'
@@ -96,7 +96,7 @@ function minimalPdf(text) {
 }
 
 const browser = await launchChromium()
-const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true })
 
 const client = await ctx.newPage()
 const depot = await ctx.newPage()
@@ -223,16 +223,11 @@ log('listing updated with no reload:', JSON.stringify(rows))
 await client.waitForTimeout(600)
 await client.screenshot({ path: '/tmp/client-files.png' })
 
-// --- click the file: fetch it and open it ----------------------------
-// Clicking the name means "bring it over and show me". FETCH, tested
-// further down, is the same transfer without the opening.
-await shared().locator('.fr-open').first().click()
+// --- a sent file arrives by itself -----------------------------------
+// Nothing is clicked here. Picking a file on the phone is sending it.
 await client.waitForSelector('.received-row', { timeout: 40000 })
-log('received:', (await client.locator('.received-row').first().innerText()).replace(/\s+/g, ' '))
-await client.waitForSelector('.pv', { timeout: 15000 })
-log('clicking the file opened it as well as fetching it ✓')
-await client.keyboard.press('Escape')
-await client.waitForSelector('.pv', { state: 'detached', timeout: 5000 })
+log('received with no click:', (await client.locator('.received-row').first().innerText()).replace(/\s+/g, ' '),
+  (await client.locator('.pv').count()) === 0 ? '✓ and nothing opened over the page' : '✗ OPENED ITSELF')
 await client.screenshot({ path: '/tmp/client-received.png' })
 
 // --- a file already in hand is not asked for twice -------------------
@@ -271,16 +266,9 @@ await client.waitForFunction(
   null,
   { timeout: 20000 },
 )
-const heldOnNewFile = await client.locator('.fr .held').count()
-log(`listing swapped to the png; stale HELD marks: ${heldOnNewFile}`,
-  heldOnNewFile === 0 ? '✓ not claimed as held' : '✗ CLAIMS TO HOLD THE OLD FILE')
-
-await shared().locator('.fr-open').first().click()
 await client.waitForSelector('.fr .held', { timeout: 40000 })
-await client.keyboard.press('Escape')
-await client.waitForSelector('.pv', { state: 'detached', timeout: 8000 })
 const afterPng = await fetches()
-log(`png fetched (${before} -> ${afterPng})`, afterPng > before ? '✓ went over the wire' : '✗ SERVED STALE BYTES')
+log(`png arrived (${before} -> ${afterPng})`, afterPng === before + 1 ? '✓ went over the wire once' : '✗ SERVED STALE BYTES')
 
 await shared().locator('.fr-open').first().click()
 await client.waitForSelector('.pv img', { timeout: 10000 })
@@ -338,6 +326,15 @@ await client.waitForSelector('.ftable', { timeout: 10000 })
 // FETCH brings it over and says nothing more; the name brings it over
 // and opens it. Below, PREVIEW stays in the browser and DOWNLOAD is the
 // only thing that writes to the machine.
+//
+// With auto-receive off, which is when a small file still has to be
+// asked for.
+const autoReceive = async (on) => {
+  await client.getByRole('button', { name: 'Settings' }).click()
+  await client.getByRole('radiogroup', { name: 'Auto-receive' }).getByRole('radio', { name: on ? 'ON' : 'OFF' }).click()
+  await client.getByRole('button', { name: 'Close' }).click()
+}
+await autoReceive(false)
 await offerOnly('/tmp/fetchonly.txt')
 await client.waitForFunction(
   () => [...document.querySelectorAll('.fr:not(.fr-note) .fn')].some((n) => n.textContent === 'fetchonly.txt'),
@@ -345,6 +342,9 @@ await client.waitForFunction(
   { timeout: 20000 },
 )
 const beforeFetch = await fetches()
+await client.waitForTimeout(1500)
+log('auto-receive off: nothing comes over by itself',
+  (await client.locator('.fr .held').count()) === 0 && (await fetches()) === beforeFetch ? '✓' : '✗ FETCHED ANYWAY')
 await shared().locator('.fr-fetch').first().click()
 await client.waitForSelector('.fr .held', { timeout: 40000 })
 const openedByFetch = await client.locator('.pv').count()
@@ -367,13 +367,28 @@ log('PREVIEW opened from the cache ✓  (fetches unchanged:', await fetches(), '
 await client.keyboard.press('Escape')
 await client.waitForSelector('.pv', { state: 'detached', timeout: 5000 })
 
-// --- too large to draw: shadowed, and it says why --------------------
+// --- removed here means removed, though the phone still offers it -----
+await autoReceive(true)
+const beforeRemove = await fetches()
+await row.locator('.received-remove').click()
+await client.waitForTimeout(1500)
+log('removed a file the phone still offers:',
+  (await row.count()) === 0 && (await fetches()) === beforeRemove && (await shared().locator('.fr-fetch').innerText()) === 'FETCH'
+    ? '✓ stays gone, and can still be asked for'
+    : '✗ CAME BACK')
+
+// --- too big: waits to be asked, says why, and saves in one click -----
 await offerOnly('/tmp/huge.txt')
 await client.waitForFunction(
   () => [...document.querySelectorAll('.fr:not(.fr-note) .fn')].some((n) => n.textContent === 'huge.txt'),
   null,
   { timeout: 20000 },
 )
+await client.waitForTimeout(1500)
+log('a 52 MB file:',
+  (await fetches()) === beforeRemove && (await shared().locator('.fr-fetch').innerText()) === 'DOWNLOAD'
+    ? '✓ not brought over, offers DOWNLOAD'
+    : '✗ BROUGHT OVER UNASKED')
 await shared().locator('.fr-open').first().click()
 await client.waitForSelector('.dlg', { timeout: 10000 })
 const refusal = await client.evaluate(() => ({
@@ -381,40 +396,16 @@ const refusal = await client.evaluate(() => ({
   body: document.querySelector('.dlg-body')?.textContent,
   offers: [...document.querySelectorAll('.dlg-actions button')].map((b) => b.textContent),
 }))
-log('clicking a too-large file:', JSON.stringify(refusal))
-log(
-  refusal.title === 'Too large to preview' && refusal.offers.includes('Fetch it anyway')
-    ? '  ✓ refused, explained, and still offers the thing that works'
-    : '  ✗ WRONG REFUSAL',
-)
+log('clicking its name:', JSON.stringify(refusal),
+  refusal.title === 'Too big to preview' && refusal.offers.includes('Download') ? '✓' : '✗ WRONG REFUSAL')
 await client.screenshot({ path: '/tmp/client-toobig.png' })
+const saved = client.waitForEvent('download', { timeout: 90000 })
 await client.locator('.dlg-go').click()
-await client.waitForSelector('.fr .held', { timeout: 60000 })
-
-const shadowed = await client.evaluate(() => {
-  const r = [...document.querySelectorAll('.received-row')].find((x) => x.textContent.includes('huge.txt'))
-  const b = r?.querySelector('button.received-act')
-  const style = b ? getComputedStyle(b) : null
-  return {
-    dimmed: b?.className.includes('off') && Number(style?.opacity) < 1,
-    // Not disabled in any sense a machine reads: it still takes clicks,
-    // and a screen reader is not told otherwise.
-    reallyClickable: b !== null && !b?.hasAttribute('disabled') && !b?.hasAttribute('aria-disabled'),
-    explains: (b?.getAttribute('title') ?? '').slice(0, 40),
-  }
-})
-log('its PREVIEW in the lower list:', JSON.stringify(shadowed),
-  shadowed.dimmed && shadowed.reallyClickable ? '✓ shadowed but live' : '✗ WRONG STATE')
-
-// Shadowed, not disabled: the click still lands and gets an answer.
-await client
-  .locator('.received-row')
-  .filter({ hasText: 'huge.txt' })
-  .locator('button.received-act')
-  .click()
-await client.waitForSelector('.dlg', { timeout: 10000 })
-log('clicking the shadowed PREVIEW still explains itself ✓')
-await client.keyboard.press('Escape')
+const onDisk = await saved
+log('one click saved it:', onDisk.suggestedFilename(), statSync(await onDisk.path()).size,
+  statSync(await onDisk.path()).size === 52_000_000 ? '✓ whole' : '✗ WRONG SIZE')
+const bigActs = await client.locator('.received-row').filter({ hasText: 'huge.txt' }).locator('.received-act').allInnerTexts()
+log('its actions once here:', JSON.stringify(bigActs), bigActs.join() === 'DOWNLOAD' ? '✓ no preview offered' : '✗')
 
 // --- a preview that cannot decode must say so ------------------------
 await offerOnly('/tmp/broken.jpg')

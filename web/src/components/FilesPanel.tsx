@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { DepotConnection } from '../pairing/clientReconnect'
 import type { DirEntry } from '../transport/transferSession'
 import { formatBytes, formatDay, nowMs } from '../format'
+import { isBig, markReceived, nextToReceive, useAutoReceive, wasReceived } from '../autoReceive'
 import { heldFor, keyFor, type HeldFile } from '../heldFiles'
 import { describePreview, previewBlockedReason } from '../preview'
 import { CACHE_CLEARED_EVENT, clearAllCached, deleteCachedFile, listCachedFiles, putCachedFile } from '../storage/fileCache'
@@ -24,6 +25,17 @@ interface Outgoing {
   state: 'waiting' | 'sending' | 'sent' | 'failed'
   storedAs?: string
   error?: string
+}
+
+/** What a click wanted done with a file once it is here. */
+type Then = 'preview' | 'download' | 'keep'
+
+/** Writes a held file to the machine, as clicking its DOWNLOAD link does. */
+function saveToDisk(file: HeldFile): void {
+  const link = document.createElement('a')
+  link.href = file.url
+  link.download = file.name
+  link.click()
 }
 
 interface Props {
@@ -52,6 +64,13 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   const [transfer, setTransfer] = useState<TransferState | null>(null)
   const [received, setReceived] = useState<HeldFile[]>([])
   const [pending, setPending] = useState<string | null>(null)
+  /** A click made while something else was coming over. */
+  const [wanted, setWanted] = useState<{ entry: DirEntry; then: Then } | null>(null)
+  /** Whether what earlier visits left in this browser has been read back. */
+  const [restored, setRestored] = useState(false)
+  const [autoReceive] = useAutoReceive()
+  /** Not tried again by itself until the page reconnects. */
+  const failedRef = useRef(new Set<string>())
   const [previewing, setPreviewing] = useState<string | null>(null)
   // The refusal dialog for a file too large to draw in a tab.
   const [uploading, setUploading] = useState<TransferState | null>(null)
@@ -99,7 +118,9 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     let cancelled = false
     void (async () => {
       const cached = await listCachedFiles()
-      if (cancelled || cached.length === 0) return
+      if (cancelled) return
+      setRestored(true)
+      if (cached.length === 0) return
       const restored = cached.map((file) => {
         const url = URL.createObjectURL(file.blob)
         urlsRef.current.push(url)
@@ -186,7 +207,9 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     try {
       const listed = await session.list(handle)
       setEntries(listed)
-      if (trailRef.current.length === 0) setRoots(listed)
+      // The root is read even from inside a folder: it is where files the
+      // phone sends turn up, and they arrive wherever this page is.
+      setRoots(trailRef.current.length === 0 ? listed : await session.list(''))
       return listed
     } catch {
       // A failed refresh leaves what is already shown; the connection
@@ -212,7 +235,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   }, [refresh])
 
   const fetchFile = useCallback(
-    async (entry: DirEntry) => {
+    async (entry: DirEntry): Promise<HeldFile | null> => {
       setPending(entry.handle)
       const startedAt = nowMs()
       setTransfer({ name: entry.name, bytesReceived: 0, bytesTotal: entry.size ?? 0, startedAt, updatedAt: startedAt })
@@ -277,77 +300,110 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
           URL.revokeObjectURL(previous.url)
           urlsRef.current = urlsRef.current.filter((u) => u !== previous.url)
         }
+        // Before the state below, which is what the next click reads.
+        receivedRef.current = [held, ...receivedRef.current.filter((f) => f.key !== key)]
         setReceived((prev) => [held, ...prev.filter((f) => f.key !== key)])
+        markReceived(key)
         log(
           persisted
             ? `${file.name} verified against the manifest and whole-file hash, and kept`
             : `${file.name} verified — too large to keep, so a reload will need it again`,
         )
+        return held
       } catch (err) {
+        failedRef.current.add(keyFor(entry))
         onError(err instanceof Error ? err.message : String(err))
       } finally {
         setTransfer(null)
         setPending(null)
       }
+      return null
     },
     [session, log, onError],
   )
 
-  /**
-   * Clicking a file.
-   *
-   * A file already in hand is opened, not asked for again: the bytes are
-   * here, and re-fetching would spend the phone's battery and both ends'
-   * data to arrive at what the browser is already holding. Only a listing
-   * that disagrees with the held copy sends it back over the wire.
-   */
+  /** True while a queue is running, including between two of its files. */
+  const sending = outbox.some((o) => o.state === 'waiting' || o.state === 'sending')
+
   /** Why this file cannot be drawn, or null. Size is known from the listing. */
   const blockedReason = (file: { name: string; size?: number; mime?: string }): string | null =>
     previewBlockedReason(describePreview(file.name, file.mime), file.size ?? 0)
 
-  /** Bring it over and say nothing more — the FETCH action on a row. */
-  const fetchOnly = async (entry: DirEntry) => {
-    if (pending || heldFor(received, entry)) return
-    await fetchFile(entry)
+  /**
+   * Does what a click asked for, bringing the file over first if it is not
+   * already here. A file in hand is never asked for twice: re-fetching would
+   * spend the phone's battery and both ends' data on bytes this browser has.
+   */
+  const bring = async (entry: DirEntry, then: Then) => {
+    const file = heldFor(receivedRef.current, entry) ?? (await fetchFile(entry))
+    if (!file) return
+    if (then === 'preview') setPreviewing(file.key)
+    if (then === 'download') saveToDisk(file)
   }
 
   /**
-   * Clicking the file itself: bring it over and open it.
-   *
-   * The two actions are one code path with different endings, which is
-   * the point — fetching is fetching, and whether a preview follows is a
-   * property of the click, not of the transfer.
+   * A click on a file in the listing. One transfer runs at a time, so a
+   * click during another is remembered and goes next, ahead of anything
+   * arriving by itself.
    */
-  const fetchAndPreview = async (entry: DirEntry) => {
-    if (pending) return
-    const reason = blockedReason(entry)
-    if (reason !== null) {
-      const held = heldFor(received, entry)
-      setRefused({
-        title: 'Too large to preview',
-        body: reason,
-        action: held
-          ? undefined
-          : { label: 'Fetch it anyway', onClick: () => void fetchFile(entry) },
-      })
-      return
-    }
-    const held = heldFor(received, entry)
-    if (held) {
-      setPreviewing(held.key)
-      return
-    }
-    await fetchFile(entry)
-    // Opened by key rather than by the returned value: fetchFile owns the
-    // received list, and reading it back is what keeps one source of truth.
-    setPreviewing(keyFor(entry))
+  const ask = (entry: DirEntry, then: Then) => {
+    if (pending !== null && !heldFor(received, entry)) setWanted({ entry, then })
+    else void bring(entry, then)
   }
+
+  /** Clicking the name: show it, or say why it can only be downloaded. */
+  const openFile = (entry: DirEntry) => {
+    const reason = blockedReason(entry)
+    if (reason === null) {
+      ask(entry, 'preview')
+      return
+    }
+    setRefused({
+      title: 'Too big to preview',
+      body: reason,
+      action: { label: 'Download', onClick: () => ask(entry, 'download') },
+    })
+  }
+
+  /*
+   * What to bring over next: whatever was clicked, then whatever the phone
+   * has sent (see autoReceive.ts). Held back until the files kept from last
+   * time are known, or a reload would fetch them all again, and while this
+   * browser is sending.
+   */
+  useEffect(() => {
+    if (!restored || pending !== null || sending) return
+    const next = wanted
+      ? undefined
+      : autoReceive
+        ? nextToReceive(
+            roots,
+            (key) => received.some((f) => f.key === key),
+            (key) => wasReceived(key) || failedRef.current.has(key),
+          )
+        : undefined
+    if (!wanted && !next) return
+    // Out of the effect itself, which must not set state as it runs.
+    const timer = setTimeout(() => {
+      if (wanted) {
+        setWanted(null)
+        void bring(wanted.entry, wanted.then)
+      } else if (next) {
+        void fetchFile(next)
+      }
+    }, 0)
+    return () => clearTimeout(timer)
+  })
 
   /** PREVIEW in the lower list, which never goes back to the Depot. */
   const previewHeld = (file: HeldFile) => {
     const reason = blockedReason(file)
     if (reason !== null) {
-      setRefused({ title: 'Too large to preview', body: reason })
+      setRefused({
+        title: 'Too big to preview',
+        body: reason,
+        action: { label: 'Download', onClick: () => saveToDisk(file) },
+      })
       return
     }
     setPreviewing(file.key)
@@ -371,6 +427,8 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     if (file) URL.revokeObjectURL(file.url)
     setPreviewing((p) => (p === key ? null : p))
     setReceived((prev) => prev.filter((f) => f.key !== key))
+    // Removed is not "not here yet": the phone may still be offering it.
+    markReceived(key)
     void deleteCachedFile(key)
   }
 
@@ -382,7 +440,10 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   // Cleared from here or from settings, the list follows.
   useEffect(() => {
     const onCleared = () => {
-      for (const file of receivedRef.current) URL.revokeObjectURL(file.url)
+      for (const file of receivedRef.current) {
+        URL.revokeObjectURL(file.url)
+        markReceived(file.key)
+      }
       setPreviewing(null)
       setReceived([])
     }
@@ -476,9 +537,6 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
       sendingRef.current = false
     }
   }
-
-  /** True while a queue is running, including between two of its files. */
-  const sending = outbox.some((o) => o.state === 'waiting' || o.state === 'sending')
 
   /** What the Depot called the file it most recently accepted. */
   const lastStoredRef = useRef<string | null>(null)
@@ -622,17 +680,19 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
               entries.map((entry) => {
                 const held = heldFor(received, entry)
                 const busy = pending === entry.handle
-                // A held file opens from memory, so a transfer in flight
-                // is no reason to make it unclickable.
-                const frozen = pending !== null && held === undefined
+                const big = isBig(entry)
+                const queued = wanted?.entry.handle === entry.handle
+                const drawable =
+                  entry.kind === 'file' &&
+                  blockedReason(entry) === null &&
+                  describePreview(entry.name, entry.mime).kind !== 'none'
                 return (
                   <div key={entry.handle} className={busy ? 'fr fr-busy' : 'fr'}>
                     <button
                       className="fr-open"
                       onClick={() =>
-                        entry.kind === 'dir' ? void open([...trail, entry]) : void fetchAndPreview(entry)
+                        entry.kind === 'dir' ? void open([...trail, entry]) : openFile(entry)
                       }
-                      disabled={frozen}
                       title={
                         entry.kind === 'dir'
                           ? undefined
@@ -650,15 +710,29 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                     </button>
                     <div className="fr-act">
                       {entry.kind === 'dir' ? null : held ? (
-                        <span className="held">✓ HELD</span>
+                        <>
+                          {drawable && (
+                            <button className="received-act" onClick={() => openFile(entry)}>
+                              PREVIEW
+                            </button>
+                          )}
+                          <a
+                            className="received-act download held"
+                            href={held.url}
+                            download={held.name}
+                            title="Already in this browser — saves it to this computer"
+                          >
+                            DOWNLOAD
+                          </a>
+                        </>
                       ) : (
                         <button
                           className="fr-fetch"
-                          onClick={() => void fetchOnly(entry)}
-                          disabled={frozen}
-                          title="Bring it over without opening it"
+                          onClick={() => ask(entry, big ? 'download' : 'keep')}
+                          disabled={busy || queued}
+                          title={big ? 'Bring it over and save it to this computer' : 'Bring it over without opening it'}
                         >
-                          {busy ? 'FETCHING' : 'FETCH'}
+                          {busy ? 'RECEIVING' : queued ? 'NEXT' : big ? 'DOWNLOAD' : 'FETCH'}
                         </button>
                       )}
                     </div>
@@ -757,31 +831,19 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                 </button>
               </div>
               {received.map((file) => {
-                const reason = blockedReason(file)
-                const kind = describePreview(file.name, file.mime).kind
+                const drawable =
+                  blockedReason(file) === null && describePreview(file.name, file.mime).kind !== 'none'
                 return (
                   <div key={file.key} className="received-row">
                     <span className="received-name" title={file.name}>
                       {file.name}
                     </span>
                     <span className="received-size">{formatBytes(file.size)}</span>
-                    {/*
-                      Shadowed, and deliberately not marked disabled in
-                      any sense a machine reads. A disabled control
-                      swallows its own click, so the question it provokes
-                      — why can I not press this — would have nowhere to
-                      be answered; and aria-disabled would tell a screen
-                      reader the same lie, since this button does work.
-                      It is dimmed to say "not what you want", and
-                      pressing it explains why.
-                    */}
-                    <button
-                      className={reason === null ? 'received-act' : 'received-act off'}
-                      title={reason ?? undefined}
-                      onClick={() => previewHeld(file)}
-                    >
-                      {kind === 'none' ? 'DETAILS' : 'PREVIEW'}
-                    </button>
+                    {drawable && (
+                      <button className="received-act" onClick={() => previewHeld(file)}>
+                        PREVIEW
+                      </button>
+                    )}
                     {/*
                       The only thing here that writes to the machine.
                       Everything above this line happens in the browser.

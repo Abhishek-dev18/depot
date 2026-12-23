@@ -15,8 +15,8 @@ import { clearChunkCache } from './chunkCache'
  *
  * So the bargain is made explicit rather than assumed:
  *
- *  - only small files, since a cached video is a large amount of someone
- *    else's data sitting in a browser profile for no proportionate gain;
+ *  - nothing over 50 MB, which is also where previewing stops: past that
+ *    a file is something to save, not something to glance at;
  *  - a bounded total, oldest evicted first;
  *  - and Settings shows what is held, with one button to drop it all.
  *
@@ -26,17 +26,18 @@ import { clearChunkCache } from './chunkCache'
 const PREFIX = 'file:'
 
 /**
- * Above this, a file is delivered and forgotten. Photos fit; videos do
- * not, which is the intended line.
+ * Above this, a file is delivered and forgotten, and does not arrive by
+ * itself either (autoReceive.ts). The same figure as MAX_PREVIEW_SIZE, so
+ * that what can be shown is what is kept.
  *
  * Decimal, like every other figure the product shows (see format.ts), so
- * Settings reads "25.0 MB" rather than the 26.2 MB that a binary
+ * Settings reads "50.0 MB" rather than the 52.4 MB that a binary
  * megabyte turns into on the way to the screen.
  */
-export const MAX_CACHED_FILE = 25_000_000
+export const MAX_CACHED_FILE = 50_000_000
 
 /** The whole cache. Past it, the least recently received are dropped. */
-export const MAX_CACHE_TOTAL = 200_000_000
+export const MAX_CACHE_TOTAL = 500_000_000
 
 export interface CachedFile {
   /** Content identity from the listing — see keyFor. */
