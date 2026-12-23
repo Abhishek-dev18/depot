@@ -7,6 +7,7 @@ import { LinkSpeed } from './linkSpeed'
 import { maxChunkBytesFor } from './messageSize'
 import { Direction, decodeChunkFrame, decodeCtlFrame, encodeChunkFrame, encodeCtlFrame } from './frame'
 import { buildManifest, hashBytes, type ChunkInfo, type Manifest } from './manifest'
+import type { TransferTiming } from './speed'
 import { validateManifest, validateUploadName } from './validate'
 import type { DataChannels } from './webrtc'
 
@@ -114,6 +115,27 @@ interface ManifestMessage {
   manifest: Manifest
 }
 
+/**
+ * protocol.md §5.8 — a Depot is reading the file to build its MANIFEST.
+ *
+ * Advisory: it keeps a Client from giving up on a phone that is busy
+ * rather than gone, and gives it something to show.
+ */
+interface PreparingMessage {
+  type: 'PREPARING'
+  handle?: string
+  bytesDone: number
+  bytesTotal: number
+}
+
+/** §5.8 — everything a NEED asked for is on its way, and where the time went. */
+interface SentMessage {
+  type: 'SENT'
+  transferId: number
+  /** How long the sender had a piece ready and no room to send it. */
+  waitingMs: number
+}
+
 interface NeedMessage {
   type: 'NEED'
   transferId: number
@@ -132,6 +154,8 @@ type CtlMessage =
   | ListOkMessage
   | SharedChangedMessage
   | ManifestMessage
+  | PreparingMessage
+  | SentMessage
   | NeedMessage
   | PutMessage
   | PutOkMessage
@@ -171,8 +195,25 @@ function encodeUtf8(s: string): Uint8Array {
 interface CtlCodec {
   send: (msg: CtlMessage) => Promise<void>
   onMessage: (handler: (msg: CtlMessage) => void) => () => void
-  waitFor: <T extends CtlMessage>(predicate: (msg: CtlMessage) => msg is T, timeoutMs?: number) => Promise<T>
+  waitFor: <T extends CtlMessage>(
+    predicate: (msg: CtlMessage) => msg is T,
+    timeoutMs?: number,
+    patience?: Patience,
+  ) => Promise<T>
   close: () => void
+}
+
+/**
+ * For a wait that is a check for silence rather than a deadline.
+ *
+ * Anything at all arriving on `ctl` starts the clock again, including the
+ * pieces of a message still being gathered: the list of pieces of a large
+ * file is itself megabytes, and on mobile data that alone outlasted the
+ * whole allowance.
+ */
+interface Patience {
+  /** Set by waitFor: starts the clock again for a reason of the caller's own. */
+  restart?: () => void
 }
 
 /*
@@ -332,6 +373,8 @@ function createCtlCodec(channels: DataChannels, keys: SessionKeys, role: 'client
   // same frame as a replay. With one waiter at a time that never showed;
   // browsing runs a standing handler alongside waitFor, which would have.
   const handlers = new Set<(msg: CtlMessage) => void>()
+  /** Waits to start again whenever the peer shows it is there. */
+  const alive = new Set<() => void>()
 
   const listener = (ev: MessageEvent) => {
     void (async () => {
@@ -339,6 +382,7 @@ function createCtlCodec(channels: DataChannels, keys: SessionKeys, role: 'client
         const raw = new Uint8Array(ev.data as ArrayBuffer)
         const { counter, plaintext } = await decodeCtlFrame(recvKey, recvDirection, raw)
         if (!acceptCounter(counter)) return // replayed, or too old to matter
+        for (const again of alive) again()
         let parsed: unknown = JSON.parse(new TextDecoder().decode(plaintext))
         if (isCtlPart(parsed)) parsed = gather(parsed)
         if (!parsed || typeof parsed !== 'object' || !('type' in parsed)) return
@@ -361,6 +405,7 @@ function createCtlCodec(channels: DataChannels, keys: SessionKeys, role: 'client
 
   function close(): void {
     handlers.clear()
+    alive.clear()
     assembling.clear()
     channels.ctl.removeEventListener('message', listener)
   }
@@ -368,19 +413,34 @@ function createCtlCodec(channels: DataChannels, keys: SessionKeys, role: 'client
   function waitFor<T extends CtlMessage>(
     predicate: (msg: CtlMessage) => msg is T,
     timeoutMs = 20_000,
+    patience?: Patience,
   ): Promise<T> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const restart = () => {
+        clearTimeout(timer)
+        timer = setTimeout(() => {
+          stop()
+          reject(new Error('timed out waiting for a control message'))
+        }, timeoutMs)
+      }
+      const stop = () => {
+        clearTimeout(timer)
+        alive.delete(restart)
+        if (patience) patience.restart = undefined
         unsubscribe()
-        reject(new Error('timed out waiting for a control message'))
-      }, timeoutMs)
+      }
       const unsubscribe = onMessage((msg) => {
         if (predicate(msg)) {
-          clearTimeout(timer)
-          unsubscribe()
+          stop()
           resolve(msg)
         }
       })
+      if (patience) {
+        patience.restart = restart
+        alive.add(restart)
+      }
+      restart()
     })
   }
 
@@ -696,6 +756,20 @@ export interface RunningSender {
 const MAX_LIVE_TRANSFERS = 8
 
 /**
+ * How long a Depot may be silent while it reads a file.
+ *
+ * It was twenty seconds for the whole step, which a file of a gigabyte or
+ * two could outlast, and so never start. A phone that sends PREPARING is
+ * heard from twice a second; the rest of this is for one that does not.
+ */
+const PREPARE_STALL_MS = (): number =>
+  (globalThis as { DEPOT_PREPARE_STALL_MS?: number }).DEPOT_PREPARE_STALL_MS ?? 90_000
+
+/** How long a Depot may take to check and store an upload once it has all of it. */
+const STORE_STALL_MS = (): number =>
+  (globalThis as { DEPOT_STORE_STALL_MS?: number }).DEPOT_STORE_STALL_MS ?? 120_000
+
+/**
  * How long a download may hear nothing before it is given up on.
  *
  * A gap, not a total: see the receive loop. Matched to §5.10's upload
@@ -996,6 +1070,10 @@ export async function runFileSender(
         file.name,
         file.bytes,
         cdcParamsForAvg(avg, maxChunkSize),
+        (bytesDone) =>
+          void ctl
+            .send({ type: 'PREPARING', handle: msg.handle, bytesDone, bytesTotal: file.bytes.length })
+            .catch(() => {}),
       )
       transfers.set(transferId, { manifest, bytes: file.bytes })
       await ctl.send({ type: 'MANIFEST', manifest })
@@ -1012,6 +1090,7 @@ export async function runFileSender(
       const entry = transfers.get(msg.transferId)
       if (!entry) return
       let bytesSent = 0
+      let waitingMs = 0
       for (const index of msg.indices) {
         const info = entry.manifest.chunks[index]
         if (!info) continue
@@ -1038,7 +1117,9 @@ export async function runFileSender(
           plaintext: payload,
           compressed,
         })
+        const readyAt = performance.now()
         await waitForDrain(channels.data)
+        waitingMs += performance.now() - readyAt
         channels.data.send(new Uint8Array(frame)) // fresh ArrayBuffer-backed copy — RTCDataChannel.send()'s stricter typed-array generic wants it
         // Measured around the wait, not around the codec: what this has
         // to estimate is how fast the wire drains, and folding the
@@ -1055,6 +1136,7 @@ export async function runFileSender(
           bytesTotal: entry.manifest.size,
         })
       }
+      await ctl.send({ type: 'SENT', transferId: msg.transferId, waitingMs: Math.round(waitingMs) })
     }
   }
 
@@ -1078,7 +1160,16 @@ export async function runFileSender(
 }
 
 export interface ReceiverEvent {
-  type: 'manifest' | 'resumed' | 'chunk-received' | 'chunk-invalid'
+  type:
+    | 'preparing'
+    | 'manifest'
+    | 'resumed'
+    | 'chunk-received'
+    | 'chunk-invalid'
+    /** Every piece is here; the whole is being checked and put together. */
+    | 'saving'
+    | 'timing'
+  timing?: TransferTiming
   index?: number
   total?: number
   bytesReceived?: number
@@ -1108,7 +1199,7 @@ export interface ReceivedFile {
  */
 /** What a Client learns while pushing a file up (§5.10). */
 export interface SendEvent {
-  type: 'manifest-built' | 'accepted' | 'chunk-sent' | 'stored'
+  type: 'preparing' | 'manifest-built' | 'accepted' | 'chunk-sent' | 'saving' | 'stored'
   index?: number
   total?: number
   bytesSent?: number
@@ -1258,12 +1349,14 @@ export async function openClientSession(
       name,
       file.bytes,
       cdcParamsForAvg(negotiatedChunkSize, negotiatedChunkSize),
+      (bytesDone) => onEvent({ type: 'preparing', bytesSent: bytesDone, bytesTotal: file.bytes.length }),
     )
     onEvent({ type: 'manifest-built', total: manifest.chunkCount })
 
     const accepted = ctl.waitFor(
       (m): m is PutOkMessage | ErrorMessage => m.type === 'PUT_OK' || m.type === 'ERROR',
-      30_000,
+      PREPARE_STALL_MS(),
+      {},
     )
     await ctl.send({
       type: 'PUT',
@@ -1281,16 +1374,28 @@ export async function openClientSession(
 
     // Armed before the last chunk goes out, for the reason the receive
     // path documents: an answer that beats the subscribe is lost.
+    //
+    // The time allowed runs from the last chunk sent, not the first. They
+    // used to cover the whole upload, so one that took longer than that
+    // was reported as failed however well it was going.
+    const patience: Patience = {}
+    let refused = false
     const stored = ctl.waitFor(
       (m): m is PutDoneMessage | ErrorMessage =>
         (m.type === 'PUT_DONE' && m.uploadId === reply.uploadId) || m.type === 'ERROR',
-      120_000,
+      STORE_STALL_MS(),
+      patience,
+    )
+    void stored.then(
+      (m) => (refused = m.type === 'ERROR'),
+      () => (refused = true),
     )
 
     let bytesSent = 0
     for (const index of reply.need) {
       const info = manifest.chunks[index]
       if (!info) continue
+      if (refused) break // no use sending the rest; the reason is reported below
       const plaintext = file.bytes.subarray(info.offset, info.offset + info.length)
 
       let payload = plaintext
@@ -1318,6 +1423,7 @@ export async function openClientSession(
       // Measured around the wait, not around the codec: see linkSpeed.ts.
       uploadSpeed.sample(payload.length, performance.now() - putOnWireAt)
 
+      patience.restart?.()
       bytesSent += info.length
       onEvent({
         type: 'chunk-sent',
@@ -1328,6 +1434,7 @@ export async function openClientSession(
       })
     }
 
+    if (!refused) onEvent({ type: 'saving' })
     const done = await stored.catch(() => {
       // Naming the step: a Depot that dropped every chunk without saying
       // so leaves exactly this wait hanging, and "timed out waiting for a
@@ -1362,15 +1469,20 @@ async function receiveFile(
 ): Promise<ReceivedFile> {
   const pending = ctl.waitFor(
     (m): m is ManifestMessage | ErrorMessage => m.type === 'MANIFEST' || m.type === 'ERROR',
-    20_000,
+    PREPARE_STALL_MS(),
+    {},
   )
+  const stopListening = ctl.onMessage((m) => {
+    if (m.type !== 'PREPARING' || m.handle !== handle) return
+    onEvent({ type: 'preparing', bytesReceived: Number(m.bytesDone) || 0, bytesTotal: Number(m.bytesTotal) || 0 })
+  })
   await ctl.send({ type: 'REQUEST_FILE', handle })
   const reply = await pending.catch(() => {
     // Naming the step matters here: "timed out waiting for a control
     // message" tells the user nothing, and this is the wait that a Depot
     // which died mid-request leaves hanging.
     throw new Error('the Depot did not answer the request for this file')
-  })
+  }).finally(stopListening)
   if (reply.type === 'ERROR') throw new Error(reply.message)
   // Checked before anything acts on it — see validate.ts for why a bad
   // manifest would otherwise surface as a hang rather than an error.
@@ -1400,6 +1512,13 @@ async function receiveFile(
 
   if (needed.length > 0) {
     const outstanding = new Set(needed)
+    const startedAt = performance.now()
+    const alreadyHad = bytesReceived
+    let busyMs = 0
+    let phoneWaitingMs: number | undefined
+    const stopTiming = ctl.onMessage((m) => {
+      if (m.type === 'SENT' && m.transferId === manifest.transferId) phoneWaitingMs = Number(m.waitingMs) || 0
+    })
     // Written in batches rather than one transaction per chunk: a
     // 600 MB file is thousands of chunks, and a transaction each would
     // cost more than the transfer.
@@ -1449,6 +1568,7 @@ async function receiveFile(
         void (async () => {
           try {
             const raw = new Uint8Array(ev.data as ArrayBuffer)
+            const workStarted = performance.now()
             const decoded = await decodeChunkFrame(keys.kD2C, Direction.DepotToClient, raw)
             if (decoded.transferId !== manifest.transferId) return
             const info = manifest.chunks[decoded.chunkIndex]
@@ -1463,6 +1583,7 @@ async function receiveFile(
 
             outstanding.delete(decoded.chunkIndex)
             pending.push([info.hash, plaintext])
+            busyMs += performance.now() - workStarted
             // Something arrived, so the link is alive: start the window
             // again rather than counting down towards a file's size.
             stillWaiting()
@@ -1499,20 +1620,40 @@ async function receiveFile(
           channels.data.removeEventListener('message', onMessage)
           reject(err instanceof Error ? err : new Error(String(err)))
         })
+    }).finally(stopTiming)
+    onEvent({
+      type: 'timing',
+      timing: {
+        bytes: bytesReceived - alreadyHad,
+        totalMs: performance.now() - startedAt,
+        browserBusyMs: busyMs,
+        phoneWaitingMs,
+      },
     })
   }
+  onEvent({ type: 'saving' })
 
   // Assembled as Blob parts and hashed incrementally, so a large file is
   // never held in one contiguous buffer. A 600 MB video would otherwise
   // need that buffer plus the Blob's own copy.
   const s = await sodium()
   const hashState = s.crypto_generichash_init(null, 32)
-  const parts: BlobPart[] = []
+  // Folded into Blobs as it goes: a Blob's bytes can live outside the
+  // page's memory, where thousands of loose arrays cannot.
+  const parts: Blob[] = []
+  let loose: BlobPart[] = []
+  let looseBytes = 0
   for (const info of manifest.chunks) {
     const chunk = await getChunk(info.hash)
     if (!chunk) throw new Error(`missing chunk ${info.index} after all chunks reported received`)
     s.crypto_generichash_update(hashState, chunk)
-    parts.push(chunk.slice())
+    loose.push(chunk.slice())
+    looseBytes += chunk.length
+    if (looseBytes >= 32 * 1024 * 1024) {
+      parts.push(new Blob(loose))
+      loose = []
+      looseBytes = 0
+    }
   }
   const fileHash = toBase64(s.crypto_generichash_final(hashState, 32))
   if (fileHash !== manifest.fileHash) throw new Error('whole-file hash mismatch after reassembly')
@@ -1522,5 +1663,5 @@ async function receiveFile(
   // copy of the Depot, which is exactly what the product does not do.
   await dropChunks(allHashes)
 
-  return { name: manifest.name, size: manifest.size, blob: new Blob(parts) }
+  return { name: manifest.name, size: manifest.size, blob: new Blob([...parts, ...loose]) }
 }

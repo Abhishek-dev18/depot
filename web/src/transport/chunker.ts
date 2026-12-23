@@ -47,7 +47,7 @@ function maskWithBits(bits: number): number {
 }
 
 /** Finds the length of the next chunk at the start of `buffer` (which may extend beyond it). */
-function findCutLength(buffer: Uint8Array, params: CdcParams): number {
+export function findCutLength(buffer: Uint8Array, params: CdcParams): number {
   const { minSize, avgSize, maxSize } = params
   const n = buffer.length
   if (n <= minSize) return n

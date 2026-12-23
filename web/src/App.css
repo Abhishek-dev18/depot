@@ -1544,6 +1544,10 @@ code {
   border-radius: 2px;
   transition: width 0.2s linear;
 }
+/* Reading the file, not moving it: a different bar, so it filling twice makes sense. */
+.xfer .bar-prep i {
+  background: var(--ink3);
+}
 .xm {
   display: flex;
   gap: 16px;

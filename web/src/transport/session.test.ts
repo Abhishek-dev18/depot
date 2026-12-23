@@ -6,6 +6,7 @@ import { cdcParamsForAvg } from './chunkSize'
 import {
   openClientSession,
   runFileSender,
+  memoryInbox,
   offeredFilesSource,
   singleFileSource,
   type DepotSource,
@@ -99,6 +100,8 @@ class RefusesOversized extends FakeChannel {
 function linkedChannels(
   options: {
     clientCtl?: () => FakeChannel
+    depotCtl?: () => FakeChannel
+    clientData?: () => FakeChannel
     depotData?: () => FakeChannel
     /** What SCTP negotiated, enforced on both ends as a real link does. */
     maxMessageSize?: number
@@ -122,8 +125,8 @@ function linkedChannels(
     b.peer = a
     return [a, b] as const
   }
-  const [clientCtl, depotCtl] = makePair(options.clientCtl?.())
-  const [depotData, clientData] = makePair(options.depotData?.())
+  const [clientCtl, depotCtl] = makePair(options.clientCtl?.(), options.depotCtl?.())
+  const [depotData, clientData] = makePair(options.depotData?.(), options.clientData?.())
 
   // sampleNetwork() only iterates the report, so an empty one is a valid
   // "nothing to learn yet" and leaves the chunk sizer at its default.
@@ -796,6 +799,76 @@ describe('a download that is slow but never silent', () => {
     session.close()
     sender.stop()
   })
+})
+
+/**
+ * A film never started on mobile data: the phone had twenty seconds in
+ * all to read it and deliver a list of its pieces megabytes long. And an
+ * upload had two minutes in all, however well it was going.
+ */
+describe('a large file on a slow link', () => {
+  const g = globalThis as { DEPOT_PREPARE_STALL_MS?: number; DEPOT_STORE_STALL_MS?: number; DEPOT_FORCE_CHUNK_TIER?: number }
+  afterEach(() => {
+    delete g.DEPOT_PREPARE_STALL_MS
+    delete g.DEPOT_STORE_STALL_MS
+    delete g.DEPOT_FORCE_CHUNK_TIER
+  })
+
+  it('waits for a long list of pieces that keeps arriving', async () => {
+    g.DEPOT_PREPARE_STALL_MS = 250
+    const slow = new Dawdles()
+    // Small pieces, so that the list of them is long.
+    g.DEPOT_FORCE_CHUNK_TIER = 4096
+    const file = fileOf('film.mp4', 4_000_000, 21)
+    const { session, stop } = await connect(singleFileSource(() => file), { depotCtl: () => slow })
+    const [entry] = await session.list('')
+    slow.delayMs = 120
+    const started = Date.now()
+    let manifestAfter = 0
+    const got = await session.fetch(entry.handle, (e) => {
+      if (e.type === 'manifest') manifestAfter = Date.now() - started
+    })
+    expect(got.size).toBe(file.bytes.length)
+    expect(manifestAfter, 'the point is that it took longer than one window').toBeGreaterThan(250)
+    session.close()
+    stop()
+  }, 20_000)
+
+  it('still gives up on a Depot that says nothing at all', async () => {
+    g.DEPOT_PREPARE_STALL_MS = 200
+    const file = fileOf('gone.bin', 1000)
+    const source = singleFileSource(() => file)
+    const { session, stop } = await connect({ ...source, open: () => new Promise(() => {}) })
+    const [entry] = await session.list('')
+    await expect(session.fetch(entry.handle)).rejects.toThrow(/did not answer/)
+    session.close()
+    stop()
+  })
+
+  it('does not call an upload failed for taking longer than the wait at its end', async () => {
+    g.DEPOT_STORE_STALL_MS = 400
+    const slow = new Dawdles()
+    slow.delayMs = 1
+    let paused = 0
+    // Room in the channel only every so often, as on a slow uplink.
+    Object.defineProperty(slow, 'bufferedAmount', { get: () => (paused++ % 2 === 0 ? 5_000_000 : 0) })
+    const send = slow.send.bind(slow)
+    slow.send = (d) => {
+      const until = Date.now() + 60
+      while (Date.now() < until); // each piece takes a while to go
+      send(d)
+    }
+    const inbox = memoryInbox()
+    const file = fileOf('upload.bin', 8_000_000, 22)
+    const { session, stop } = await connect(singleFileSource(() => null, inbox), { clientData: () => slow, maxMessageSize: 262_144 })
+    const [target] = await session.list('')
+    const started = Date.now()
+    expect(await session.send(target.handle, file)).toBe('upload.bin')
+    expect(Date.now() - started).toBeGreaterThan(400)
+    expect(inbox.files.get('upload.bin')?.bytes.length).toBe(file.bytes.length)
+    session.close()
+    stop()
+  }, 20_000)
 })
 
 /**

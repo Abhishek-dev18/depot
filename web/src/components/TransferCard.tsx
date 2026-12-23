@@ -6,15 +6,21 @@ export interface TransferState {
   bytesTotal: number
   startedAt: number
   updatedAt: number
+  /**
+   * Which part of the job this is. Bytes only move in the middle one, and
+   * the other two can take many seconds for a large file.
+   */
+  phase: 'preparing' | 'moving' | 'saving'
+  /** Bytes per second lately; absent until it is known. */
+  rate?: number
 }
 
 /**
  * `.xfer` — the floating transfer readout from the interface spec.
  *
- * Rate and ETA are averages over the transfer so far rather than an
- * instantaneous reading: a per-chunk figure on an SCTP channel swings
- * wildly enough to be unreadable, and the number people actually want is
- * "how long until this is done".
+ * Rate and ETA cover the last few seconds: a per-chunk figure swings too
+ * much to read, and an average since the click counts the time before the
+ * first byte and so understates the speed throughout.
  */
 export function TransferCard({
   transfer,
@@ -24,9 +30,8 @@ export function TransferCard({
   /** Up is §5.10; the readout is the same, the words are not. */
   direction?: 'down' | 'up'
 }) {
-  const { bytesReceived, bytesTotal, startedAt, updatedAt } = transfer
-  const elapsed = Math.max(1, updatedAt - startedAt)
-  const rate = (bytesReceived * 1000) / elapsed
+  const { bytesReceived, bytesTotal, phase } = transfer
+  const rate = transfer.rate ?? 0
   const remaining = Math.max(0, bytesTotal - bytesReceived)
   const percent = bytesTotal > 0 ? Math.min(100, Math.round((bytesReceived / bytesTotal) * 100)) : 0
 
@@ -39,19 +44,25 @@ export function TransferCard({
         </div>
         <div className="xp">{percent}%</div>
       </div>
-      <div className="bar">
+      <div className={phase === 'preparing' ? 'bar bar-prep' : 'bar'}>
         <i style={{ width: `${percent}%` }} />
       </div>
       <div className="xm">
-        <div>
-          <b>{formatRate(rate)}</b>
-        </div>
-        <div>
-          <b>{formatBytes(remaining)}</b> left
-        </div>
-        <div>
-          <b>{formatEta(remaining, rate)}</b> eta
-        </div>
+        {phase === 'preparing' && <div role="status">Preparing file… {formatBytes(bytesTotal)}</div>}
+        {phase === 'saving' && <div role="status">Checking and saving…</div>}
+        {phase === 'moving' && (
+          <>
+            <div>
+              <b>{formatRate(rate)}</b>
+            </div>
+            <div>
+              <b>{formatBytes(remaining)}</b> left
+            </div>
+            <div>
+              <b>{formatEta(remaining, rate)}</b> eta
+            </div>
+          </>
+        )}
       </div>
     </div>
   )

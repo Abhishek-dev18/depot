@@ -118,6 +118,8 @@ fun buildManifestStreaming(
     transferId: Int,
     name: String,
     cdcParams: CdcParams,
+    /** Told how far through the file this is, after every chunk. */
+    onProgress: (Long) -> Unit = {},
     openStream: () -> InputStream,
 ): Manifest {
     val state = ByteArray(Sodium.lazy.cryptoGenericHashStateBytes())
@@ -133,6 +135,7 @@ fun buildManifestStreaming(
             )
             chunks.add(ChunkInfo(chunks.size, offset, chunk.size, hashBytes(chunk)))
             offset += chunk.size
+            onProgress(offset)
         }
     }
 
