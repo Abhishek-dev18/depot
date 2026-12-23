@@ -130,12 +130,12 @@ export function previewBlockedReason(preview: Preview, size: number): string | n
   if (preview.kind === 'text' && size > TEXT_PREVIEW_LIMIT) {
     return `This is ${formatSize(size)} of text. Anything over ${formatSize(
       TEXT_PREVIEW_LIMIT,
-    )} is shown as a file rather than printed into the page.`
+    )} can stall the page, so download it to view it.`
   }
   if (size > MAX_PREVIEW_SIZE) {
-    return `This file is ${formatSize(size)}. Previewing anything over ${formatSize(
+    return `This file is ${formatSize(size)}. Anything over ${formatSize(
       MAX_PREVIEW_SIZE,
-    )} in a browser tab risks running it out of memory, so it is offered as a download instead.`
+    )} is too big to show here, so download it to view it.`
   }
   return null
 }

@@ -695,6 +695,12 @@ listing unasked would be worse: the Depot does not know which directory the
 Client is looking at, and a Client that has navigated elsewhere would have
 to discard it.
 
+A file at the root of the listing was picked by the phone's owner, which is
+sending it, so a Client MAY fetch those without being asked. It MUST NOT do so
+for anything inside a folder, which was shared to be looked through. The web
+Client does this up to 50 MB a file, the most it will keep or preview; it can
+be switched off, and a file removed there is not fetched again by itself.
+
 This is advisory. A Client that never sees it — because the message was
 lost, or because it predates this section — is stale rather than broken,
 and re-listing at any point puts it right. A Depot must therefore never

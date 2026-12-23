@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useAutoReceive } from '../autoReceive'
 import { formatBytes } from '../format'
 import { isLoopbackSignalUrl } from '../signalUrl'
-import { MAX_CACHED_FILE, cacheUsage, clearAllCached } from '../storage/fileCache'
+import { MAX_CACHED_FILE, MAX_CACHE_TOTAL, cacheUsage, clearAllCached } from '../storage/fileCache'
 import type { TurnConfig } from '../transport/webrtc'
 import { useThemePreference, type ThemePreference } from '../theme'
 
@@ -34,6 +35,7 @@ export function ConnectionSettings({
 }: Props) {
   const [usage, setUsage] = useState<{ count: number; bytes: number } | null>(null)
   const [theme, setTheme] = useThemePreference()
+  const [autoReceive, setAutoReceive] = useAutoReceive()
 
   const readUsage = useCallback(() => {
     void cacheUsage().then(setUsage)
@@ -93,9 +95,10 @@ export function ConnectionSettings({
       </label>
 
       <p className="hint settings-section-label">
-        Downloaded files — kept in this browser so a reload does not fetch them again. Only files under{' '}
-        {formatBytes(MAX_CACHED_FILE)}; larger ones are handed over and forgotten. They never leave this
-        device, but they are file contents sitting in a browser profile, so clear them on a shared machine.
+        Received files — kept in this browser so a reload does not fetch them again, up to{' '}
+        {formatBytes(MAX_CACHED_FILE)} each and {formatBytes(MAX_CACHE_TOTAL)} in all, oldest dropped first. They
+        never leave this device, but they are file contents sitting in a browser profile, so clear them on a
+        shared machine.
       </p>
       <div className="cache-row">
         <span className="cache-usage">
@@ -113,6 +116,25 @@ export function ConnectionSettings({
         >
           Clear cache
         </button>
+      </div>
+
+      <p className="hint settings-section-label">
+        Auto-receive — files sent from the phone come over by themselves, up to {formatBytes(MAX_CACHED_FILE)}{' '}
+        each. Larger ones, and anything in a shared folder, wait to be asked for. Turn it off on a computer you
+        share.
+      </p>
+      <div className="theme-choice" role="radiogroup" aria-label="Auto-receive">
+        {[true, false].map((on) => (
+          <button
+            key={String(on)}
+            role="radio"
+            aria-checked={autoReceive === on}
+            className={autoReceive === on ? 'theme-option chosen' : 'theme-option'}
+            onClick={() => setAutoReceive(on)}
+          >
+            {on ? 'ON' : 'OFF'}
+          </button>
+        ))}
       </div>
 
       <p className="hint settings-section-label">Appearance</p>

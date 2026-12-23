@@ -1072,7 +1072,7 @@ code {
 
 .fh {
   display: grid;
-  grid-template-columns: 1fr 110px 120px 96px;
+  grid-template-columns: 1fr 110px 120px 186px;
   gap: 14px;
   padding: 11px 16px;
   align-items: center;
@@ -1111,8 +1111,9 @@ code {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  width: 96px;
-  flex: 0 0 96px;
+  gap: 12px;
+  width: 186px;
+  flex: 0 0 186px;
   padding: 0 16px 0 14px;
 }
 .fr-fetch {
@@ -1178,15 +1179,6 @@ code {
   text-overflow: ellipsis;
 }
 
-/* A file the browser is already holding: clicking opens it rather than
-   asking the Depot to send it a second time. */
-.fr .held {
-  flex: 0 0 auto;
-  font-family: var(--mono);
-  font-size: 10px;
-  letter-spacing: 0.1em;
-  color: var(--green);
-}
 .fr .n i {
   font-style: normal;
   font-size: 14px;
@@ -1302,15 +1294,6 @@ code {
 .received-act.download:hover {
   text-decoration: underline;
 }
-/* Shadowed, not disabled — it still takes the click, and answers it. */
-.received-act.off {
-  color: var(--ink3);
-  opacity: 0.45;
-}
-.received-act.off:hover {
-  color: var(--ink3);
-}
-
 /* ---------- .dlg — the one refusal that happens before the action ---------- */
 
 .dlg {
