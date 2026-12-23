@@ -18,7 +18,15 @@ function openDb(): Promise<IDBDatabase> {
         req.result.createObjectStore(STORE)
       }
     }
-    req.onsuccess = () => resolve(req.result)
+    req.onsuccess = () => {
+      const db = req.result
+      // The browser may close it under us, when it reclaims space or the
+      // user clears site data. Kept, every later call would fail on it.
+      db.onclose = () => {
+        dbPromise = null
+      }
+      resolve(db)
+    }
     req.onerror = () => {
       dbPromise = null
       reject(req.error)
@@ -51,6 +59,9 @@ export async function idbSetMany(entries: Array<[string, unknown]>): Promise<voi
     for (const [key, value] of entries) store.put(value, key)
     tx.oncomplete = () => resolve()
     tx.onerror = () => reject(tx.error)
+    // Running out of room ends a transaction with this and no error event,
+    // and a promise listening only for the other never settles.
+    tx.onabort = () => reject(tx.error ?? new Error('the browser gave up on that write'))
   })
 }
 
@@ -64,6 +75,9 @@ export async function idbDeleteMany(keys: string[]): Promise<void> {
     for (const key of keys) store.delete(key)
     tx.oncomplete = () => resolve()
     tx.onerror = () => reject(tx.error)
+    // Running out of room ends a transaction with this and no error event,
+    // and a promise listening only for the other never settles.
+    tx.onabort = () => reject(tx.error ?? new Error('the browser gave up on that write'))
   })
 }
 
@@ -84,6 +98,9 @@ export async function idbSet<T>(key: string, value: T): Promise<void> {
     tx.objectStore(STORE).put(value, key)
     tx.oncomplete = () => resolve()
     tx.onerror = () => reject(tx.error)
+    // Running out of room ends a transaction with this and no error event,
+    // and a promise listening only for the other never settles.
+    tx.onabort = () => reject(tx.error ?? new Error('the browser gave up on that write'))
   })
 }
 
@@ -94,5 +111,8 @@ export async function idbDelete(key: string): Promise<void> {
     tx.objectStore(STORE).delete(key)
     tx.oncomplete = () => resolve()
     tx.onerror = () => reject(tx.error)
+    // Running out of room ends a transaction with this and no error event,
+    // and a promise listening only for the other never settles.
+    tx.onabort = () => reject(tx.error ?? new Error('the browser gave up on that write'))
   })
 }

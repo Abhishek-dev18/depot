@@ -47,7 +47,7 @@ private val OUR_CAPS = JSONObject()
     .put("type", "CAPS")
     .put("protocolVersion", 1)
     .put("compression", org.json.JSONArray(listOf("deflate", "none")))
-    .put("features", org.json.JSONArray(listOf("cdc", "browse", "upload")))
+    .put("features", org.json.JSONArray(listOf("cdc", "browse", "upload", "pause")))
 
 /**
  * SCTP will buffer without bound if fed faster than the link drains, and a
@@ -242,6 +242,9 @@ class FileSender(
     private val transfers = java.util.concurrent.ConcurrentHashMap<Int, Pair<Manifest, ServableFile>>()
     private val nextTransferId = java.util.concurrent.atomic.AtomicInteger(1)
 
+    /** Transfers the Client has asked to hold (§5.8), by id. */
+    private val paused = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
     /**
      * §5.10 — uploads in flight, by the id this Depot issued.
      *
@@ -271,6 +274,10 @@ class FileSender(
             part.delete()
             letGo()
         }
+
+        /** Held by the Client (§5.8): silence is what was asked for. */
+        @Volatile
+        var paused = false
 
         /** Reset by each chunk that lands; firing gives the name back. */
         @Volatile
@@ -312,7 +319,10 @@ class FileSender(
             override fun onStateChange() = Unit
             override fun onMessage(buffer: DataChannel.Buffer) {
                 val raw = ByteArray(buffer.data.remaining()).also { buffer.data.get(it) }
-                ctl.receive(raw)?.let(onCtl)
+                val msg = ctl.receive(raw) ?: return
+                // Here and not in a coroutine of its own like the rest: a
+                // pause and the resume after it must land in that order.
+                if (msg.optString("type") == "PAUSE") onPause(msg) else onCtl(msg)
             }
         })
         // §5.10 — uploaded chunks arrive on the same channel served ones
@@ -571,10 +581,25 @@ class FileSender(
         if (wanted.isEmpty()) finishUpload(uploadId)
     }
 
+    /** §5.8 — the Client wants a transfer held, or let go on. */
+    private fun onPause(msg: JSONObject) {
+        val hold = msg.optBoolean("paused")
+        if (msg.has("transferId")) {
+            val id = msg.optInt("transferId", -1)
+            if (!hold) paused.remove(id) else if (transfers.containsKey(id)) paused.add(id)
+        }
+        if (msg.has("uploadId")) {
+            val id = msg.optInt("uploadId", -1)
+            uploads[id]?.paused = hold
+            touchUpload(id)
+        }
+    }
+
     /** Restarts the window; an upload that stops arriving is abandoned. */
     private fun touchUpload(uploadId: Int) {
         val upload = uploads[uploadId] ?: return
         upload.stall?.cancel()
+        if (upload.paused) return
         upload.stall = scope.launch {
             kotlinx.coroutines.delay(uploadStallMs)
             abandonUpload(uploadId, "nothing arrived for ${uploadStallMs / 1000}s")
@@ -717,7 +742,7 @@ class FileSender(
         var bytesSent = 0L
         var waitedNanos = 0L
         var lastShownAt = 0L
-        val letGo = hold()
+        var letGo = hold()
         try {
             coroutineScope {
                 // Getting pieces ready is a job of its own, so that the
@@ -740,6 +765,16 @@ class FileSender(
                 }
 
                 for (piece in ready) {
+                    if (transferId in paused) {
+                        // Nothing to stay awake for until it goes on. A
+                        // Client that leaves meanwhile closes the channel,
+                        // and the send below then says so.
+                        letGo()
+                        while (transferId in paused && channels.data.state() == DataChannel.State.OPEN) {
+                            delay(100)
+                        }
+                        letGo = hold()
+                    }
                     val readyAt = System.nanoTime()
                     awaitDrain()
                     waitedNanos += System.nanoTime() - readyAt
@@ -760,6 +795,7 @@ class FileSender(
                 }
             }
         } finally {
+            paused.remove(transferId)
             letGo()
         }
         // How long this phone stood waiting for room is what tells a slow

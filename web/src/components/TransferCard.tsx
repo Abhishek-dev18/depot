@@ -13,6 +13,7 @@ export interface TransferState {
   phase: 'preparing' | 'moving' | 'saving'
   /** Bytes per second lately; absent until it is known. */
   rate?: number
+  paused?: boolean
 }
 
 /**
@@ -25,12 +26,17 @@ export interface TransferState {
 export function TransferCard({
   transfer,
   direction = 'down',
+  canPause = false,
+  onPause,
 }: {
   transfer: TransferState
   /** Up is §5.10; the readout is the same, the words are not. */
   direction?: 'down' | 'up'
+  /** Whether the phone app is new enough to be paused. */
+  canPause?: boolean
+  onPause?: (paused: boolean) => void
 }) {
-  const { bytesReceived, bytesTotal, phase } = transfer
+  const { bytesReceived, bytesTotal, phase, paused = false } = transfer
   const rate = transfer.rate ?? 0
   const remaining = Math.max(0, bytesTotal - bytesReceived)
   const percent = bytesTotal > 0 ? Math.min(100, Math.round((bytesReceived / bytesTotal) * 100)) : 0
@@ -52,15 +58,25 @@ export function TransferCard({
         {phase === 'saving' && <div role="status">Checking and saving…</div>}
         {phase === 'moving' && (
           <>
-            <div>
-              <b>{formatRate(rate)}</b>
+            <div role={paused ? 'status' : undefined}>
+              <b>{paused ? 'Paused' : formatRate(rate)}</b>
             </div>
             <div>
               <b>{formatBytes(remaining)}</b> left
             </div>
-            <div>
-              <b>{formatEta(remaining, rate)}</b> eta
-            </div>
+            {!paused && (
+              <div>
+                <b>{formatEta(remaining, rate)}</b> eta
+              </div>
+            )}
+            <button
+              className="xpause"
+              onClick={() => onPause?.(!paused)}
+              disabled={!canPause}
+              title={canPause ? undefined : 'Update the Depot app on the phone to pause transfers'}
+            >
+              {paused ? 'RESUME' : 'PAUSE'}
+            </button>
           </>
         )}
       </div>

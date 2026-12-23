@@ -9,6 +9,7 @@ import { CACHE_CLEARED_EVENT, clearAllCached, deleteCachedFile, listCachedFiles,
 import { Dialog } from './Dialog'
 import { PreviewOverlay } from './PreviewOverlay'
 import { TransferCard, type TransferState } from './TransferCard'
+import { PauseSwitch } from '../transport/pause'
 import { limitedBy, SpeedWindow, type TransferTiming } from '../transport/speed'
 
 /**
@@ -53,10 +54,17 @@ interface Props {
 const REDRAW_EVERY_MS = 150
 
 /** Feeds a transfer card: when to redraw it, and what speed to show. */
-function progressMeter(set: (update: (prev: TransferState | null) => TransferState | null) => void) {
+function progressMeter(
+  set: (update: (prev: TransferState | null) => TransferState | null) => void,
+  pause: PauseSwitch,
+) {
   const speed = new SpeedWindow()
   let phase: TransferState['phase'] = 'preparing'
   let drawnAt = 0
+  pause.onChange((paused) => {
+    speed.restart()
+    set((prev) => prev && { ...prev, paused, rate: undefined })
+  })
   return (next: TransferState['phase'], bytes?: number, total?: number) => {
     const now = nowMs()
     if (next === 'moving' && bytes) speed.add(bytes, now)
@@ -147,7 +155,13 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     receivedRef.current = received
   }, [received])
 
+  /** The pause button of whatever is moving, each way. */
+  const downPause = useRef<PauseSwitch | null>(null)
+  const upPause = useRef<PauseSwitch | null>(null)
+
   const urlsRef = useRef<string[]>([])
+  /** Cleared before last time's files were read back: they are not to appear. */
+  const clearedRef = useRef(false)
   useEffect(
     () => () => {
       for (const url of urlsRef.current) URL.revokeObjectURL(url)
@@ -164,7 +178,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
       const cached = await listCachedFiles()
       if (cancelled) return
       setRestored(true)
-      if (cached.length === 0) return
+      if (cached.length === 0 || clearedRef.current) return
       const restored = cached.map((file) => {
         const url = URL.createObjectURL(file.blob)
         urlsRef.current.push(url)
@@ -283,7 +297,9 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
       setPending(entry.handle)
       const startedAt = nowMs()
       setTransfer({ name: entry.name, bytesReceived: 0, bytesTotal: entry.size ?? 0, startedAt, updatedAt: startedAt, phase: 'preparing' })
-      const meter = progressMeter(setTransfer)
+      const pause = new PauseSwitch()
+      downPause.current = pause
+      const meter = progressMeter(setTransfer, pause)
       try {
         const file = await session.fetch(entry.handle, (e) => {
           if (e.type === 'preparing') meter('preparing', e.bytesReceived, e.bytesTotal)
@@ -294,7 +310,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
           if (e.type === 'timing' && e.timing) log(describeTiming(e.timing))
           if (e.type === 'resumed') log(`resuming — ${e.index} of ${e.total} chunk(s) already held`)
           if (e.type === 'chunk-invalid') log(`chunk ${e.index} failed verification, dropped`)
-        })
+        }, pause)
         const url = URL.createObjectURL(file.blob)
         urlsRef.current.push(url)
         // Keyed from the listing row, never from the manifest.
@@ -473,16 +489,21 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
 
   /** Every copy held here, and every chunk kept to resume a download. */
   function clearReceived(): void {
-    void clearAllCached() // announces itself; the listener below empties the list
+    // Announces itself; the listener below empties the list.
+    clearAllCached().catch(() =>
+      onError('this browser would not delete the files it holds — reload the page and clear them again'),
+    )
   }
 
   // Cleared from here or from settings, the list follows.
   useEffect(() => {
     const onCleared = () => {
+      clearedRef.current = true
       for (const file of receivedRef.current) {
         URL.revokeObjectURL(file.url)
         markReceived(file.key)
       }
+      receivedRef.current = []
       setPreviewing(null)
       setReceived([])
     }
@@ -584,7 +605,9 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   const uploadOne = async (file: File, to: DirEntry): Promise<void> => {
     const startedAt = nowMs()
     setUploading({ name: file.name, bytesReceived: 0, bytesTotal: file.size, startedAt, updatedAt: startedAt, phase: 'preparing' })
-    const meter = progressMeter(setUploading)
+    const pause = new PauseSwitch()
+    upPause.current = pause
+    const meter = progressMeter(setUploading, pause)
     try {
       const bytes = new Uint8Array(await file.arrayBuffer())
       const stored = await session.send(
@@ -596,6 +619,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
           if (e.type === 'chunk-sent') meter('moving', e.bytesSent)
           if (e.type === 'saving') meter('saving')
         },
+        pause,
       )
       lastStoredRef.current = stored
       // A Depot never overwrites, so what it stored may not be what was
@@ -622,39 +646,33 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     onRate(rate)
   }, [rate, onRate])
 
+  /** The phone's own inbox, where what is sent from here lands. */
+  const inbox = destinations.find((d) => /\binbox\b/i.test(d.name))
+
   const previewFile = previewing === null ? undefined : received.find((f) => f.key === previewing)
 
   return (
     <div className="wbody">
-        <nav className="side">
-          <div className="sl" title={session.depotId}>
-            {depotLabel.toUpperCase()}
-          </div>
-          {roots.length === 0 && !loading && <div className="si si-empty">Nothing shared</div>}
-          {roots.map((root) => {
-            const active = trail.length > 0 && trail[0].handle === root.handle
-            return (
-              <button
-                key={root.handle}
-                className={active ? 'si on' : 'si'}
-                onClick={() => void open([root])}
-              >
-                <i aria-hidden="true">{root.kind === 'dir' ? '▤' : '▣'}</i>
-                <span className="si-name">{root.name}</span>
-                {root.count !== undefined && <span className="c">{root.count}</span>}
-              </button>
-            )
-          })}
-
-          <div className="sl sl-gap">SESSION</div>
-          <div className="si si-static">
-            <i aria-hidden="true">◱</i>
-            <span className="si-name">Transfers</span>
-            <span className="c">{received.length}</span>
-          </div>
-          <button className="si" onClick={onSettings}>
-            <i aria-hidden="true">⚙</i>
-            <span className="si-name">Settings</span>
+        <nav className="side" aria-label="Depot">
+          {inbox && (
+            <button
+              className={trail[0]?.handle === inbox.handle ? 'si on' : 'si'}
+              onClick={() => void open([inbox])}
+              title={inbox.name}
+              aria-label={inbox.name}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 13 6.5 5h11L20 13v6H4z" />
+                <path d="M4 13h5l1.5 2.5h3L15 13h5" />
+              </svg>
+            </button>
+          )}
+          <button className="si" onClick={onSettings} title="Settings" aria-label="Settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 7h9M17 7h3M4 17h3M11 17h9" />
+              <circle cx="15" cy="7" r="2" />
+              <circle cx="9" cy="17" r="2" />
+            </svg>
           </button>
         </nav>
 
@@ -915,8 +933,13 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
           onRefetch={() => void refetch(previewFile.key)}
         />
       )}
-      {transfer && <TransferCard transfer={transfer} />}
-      {uploading && <TransferCard transfer={uploading} direction="up" />}
+      {transfer && <TransferCard transfer={transfer} canPause={session.canPause} onPause={(p) => downPause.current?.set(p)} />}
+      {uploading && <TransferCard
+          transfer={uploading}
+          direction="up"
+          canPause={session.canPause}
+          onPause={(p) => upPause.current?.set(p)}
+        />}
     </div>
   )
 }

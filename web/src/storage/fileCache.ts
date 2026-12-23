@@ -97,6 +97,30 @@ export async function getCachedFile(key: string): Promise<CachedFile | undefined
   }
 }
 
+/**
+ * When everything was last cleared. Written before the deleting starts,
+ * and at once, so that a page closed or reloaded in the middle does not
+ * bring back what was cleared: anything older is treated as gone, and
+ * deleted when next come across.
+ */
+const CLEARED_AT = 'depot:files-cleared-at'
+
+function clearedAt(): number {
+  try {
+    return Number(localStorage.getItem(CLEARED_AT)) || 0
+  } catch {
+    return 0
+  }
+}
+
+function noteCleared(): void {
+  try {
+    localStorage.setItem(CLEARED_AT, String(Date.now()))
+  } catch {
+    // Without it the deleting still happens; it just has to finish.
+  }
+}
+
 /** Everything held, newest first. */
 export async function listCachedFiles(): Promise<CachedFile[]> {
   try {
@@ -105,8 +129,11 @@ export async function listCachedFiles(): Promise<CachedFile[]> {
     }
     const keys = await idbKeysWithPrefix(PREFIX)
     const records = await Promise.all(keys.map((k) => idbGet<CachedFile>(k)))
+    const since = clearedAt()
+    const leftover = keys.filter((_, i) => (records[i]?.receivedAt ?? Infinity) <= since)
+    if (leftover.length > 0) void idbDeleteMany(leftover).catch(() => {})
     return records
-      .filter((r): r is CachedFile => r !== undefined)
+      .filter((r): r is CachedFile => r !== undefined && r.receivedAt > since)
       .sort((a, b) => b.receivedAt - a.receivedAt)
   } catch {
     return []
@@ -159,13 +186,8 @@ export async function cacheUsage(): Promise<{ count: number; bytes: number }> {
 
 export async function clearFileCache(): Promise<void> {
   memory.clear()
-  try {
-    if (!(await usingIdb())) return
-    await idbDeleteMany(await idbKeysWithPrefix(PREFIX))
-  } catch {
-    // Nothing to do — a cache that cannot be read cannot be cleared
-    // either, and it is bounded regardless.
-  }
+  if (!(await usingIdb())) return
+  await idbDeleteMany(await idbKeysWithPrefix(PREFIX))
 }
 
 /** Forgets one file, so a reload does not bring it back. */
@@ -183,13 +205,18 @@ export async function deleteCachedFile(key: string): Promise<void> {
  * chunks an interrupted download left behind to resume from are file
  * contents too, and "clear the cache" that left them would be a promise
  * half kept.
+ *
+ * Rejects if the browser would not delete them, so that can be said.
  */
 export async function clearAllCached(): Promise<void> {
-  await clearFileCache()
-  await clearChunkCache()
-  // Whatever is showing these files is told, so it does not go on
-  // listing copies a reload will not bring back.
+  noteCleared()
+  // Whatever is showing these files is told first. Deleting can take many
+  // seconds, behind a large download's own writes, and a list that stood
+  // there meanwhile read as a button that had not worked.
   if (typeof window !== 'undefined') window.dispatchEvent(new Event(CACHE_CLEARED_EVENT))
+  const results = await Promise.allSettled([clearFileCache(), clearChunkCache()])
+  const failed = results.find((r) => r.status === 'rejected')
+  if (failed) throw failed.reason
 }
 
 export const CACHE_CLEARED_EVENT = 'depot:cache-cleared'

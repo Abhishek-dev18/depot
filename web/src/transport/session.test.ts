@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { putChunks, resetChunkCacheForTests } from '../storage/chunkCache'
+import { clearChunkCache, putChunks, resetChunkCacheForTests } from '../storage/chunkCache'
 import { Direction, encodeChunkFrame, encodeCtlFrame } from './frame'
 import { buildManifest } from './manifest'
 import { cdcParamsForAvg } from './chunkSize'
@@ -14,6 +14,7 @@ import {
   type SessionKeys,
   type WritableTarget,
 } from './transferSession'
+import { PauseSwitch } from './pause'
 import type { DataChannels } from './webrtc'
 
 /**
@@ -800,6 +801,75 @@ describe('a download that is slow but never silent', () => {
     sender.stop()
   })
 })
+
+describe('pausing (protocol.md §5.8)', () => {
+  const g = globalThis as { DEPOT_DOWNLOAD_STALL_MS?: number; DEPOT_UPLOAD_STALL_MS?: number; DEPOT_STORE_STALL_MS?: number }
+  afterEach(() => {
+    delete g.DEPOT_DOWNLOAD_STALL_MS
+    delete g.DEPOT_UPLOAD_STALL_MS
+    delete g.DEPOT_STORE_STALL_MS
+  })
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  it('holds a download for longer than either end would wait, then finishes it', async () => {
+    g.DEPOT_DOWNLOAD_STALL_MS = 200
+    const slow = new Dawdles()
+    slow.delayMs = 5
+    const file = fileOf('film.mp4', 3_000_000, 31)
+    const { session, stop } = await connect(singleFileSource(() => file), { depotData: () => slow })
+    expect(session.canPause).toBe(true)
+    const [entry] = await session.list('')
+    const pause = new PauseSwitch()
+    let seen = 0
+    const done = session.fetch(entry.handle, (e) => {
+      if (e.type === 'chunk-received') seen++
+      if (e.type === 'chunk-received' && seen === 3) pause.set(true)
+    }, pause)
+    await wait(600)
+    const settled = seen
+    await wait(500)
+    expect(seen, 'nothing arrives while it is held').toBe(settled)
+    pause.set(false)
+    expect(await bytesOf(await done)).toEqual(Array.from(file.bytes))
+    session.close()
+    stop()
+  }, 20_000)
+
+  it('holds an upload without the Depot giving up on it', async () => {
+    g.DEPOT_UPLOAD_STALL_MS = 200
+    const inbox = memoryInbox()
+    const file = fileOf('up.bin', 3_000_000, 32)
+    const { session, stop } = await connect(singleFileSource(() => null, inbox))
+    const [target] = await session.list('')
+    const pause = new PauseSwitch()
+    let sent = 0
+    const done = session.send(target.handle, file, (e) => {
+      if (e.type === 'chunk-sent' && ++sent === 2) pause.set(true)
+    }, pause)
+    await wait(700)
+    expect(sent).toBe(2)
+    pause.set(false)
+    expect(await done).toBe('up.bin')
+    session.close()
+    stop()
+  }, 20_000)
+})
+
+it('clearing what this browser holds does not break a download under way', async () => {
+  const slow = new Dawdles()
+  slow.delayMs = 2
+  const file = fileOf('film.mp4', 9_000_000, 33)
+  const { session, stop } = await connect(singleFileSource(() => file), { depotData: () => slow })
+  const [entry] = await session.list('')
+  let seen = 0
+  const got = await session.fetch(entry.handle, (e) => {
+    if (e.type === 'chunk-received' && ++seen === 80) void clearChunkCache()
+  })
+  expect(seen).toBeGreaterThan(80)
+  expect(got.size).toBe(file.bytes.length)
+  session.close()
+  stop()
+}, 20_000)
 
 /**
  * A film never started on mobile data: the phone had twenty seconds in

@@ -19,6 +19,11 @@ export class SpeedWindow {
     while (this.marks.length > 2 && at - this.marks[1].at >= WINDOW_MS) this.marks.shift()
   }
 
+  /** Forgets what came before, as after a pause. */
+  restart(): void {
+    this.marks = []
+  }
+
   /** Bytes per second, or undefined until there is enough to go on. */
   current(): number | undefined {
     if (this.marks.length < 2) return undefined

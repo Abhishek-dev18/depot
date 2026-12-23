@@ -1,12 +1,13 @@
 import { fromBase64, toBase64 } from '../crypto/codec'
 import { sodium } from '../crypto/sodium'
-import { cachedChunks, dropChunks, getChunk, putChunks } from '../storage/chunkCache'
+import { cachedChunks, dropChunks, getChunk, holdChunks, putChunks } from '../storage/chunkCache'
 import { AdaptiveChunkSize, cdcParamsForAvg, sampleNetwork } from './chunkSize'
 import { compress, decompress, shouldCompress } from './compression'
 import { LinkSpeed } from './linkSpeed'
 import { maxChunkBytesFor } from './messageSize'
 import { Direction, decodeChunkFrame, decodeCtlFrame, encodeChunkFrame, encodeCtlFrame } from './frame'
 import { buildManifest, hashBytes, type ChunkInfo, type Manifest } from './manifest'
+import type { PauseSwitch } from './pause'
 import type { TransferTiming } from './speed'
 import { validateManifest, validateUploadName } from './validate'
 import type { DataChannels } from './webrtc'
@@ -136,6 +137,17 @@ interface SentMessage {
   waitingMs: number
 }
 
+/**
+ * §5.8 — hold a transfer, or let it go on. From the Client only, naming a
+ * download by `transferId` or an upload by `uploadId`.
+ */
+interface PauseMessage {
+  type: 'PAUSE'
+  transferId?: number
+  uploadId?: number
+  paused: boolean
+}
+
 interface NeedMessage {
   type: 'NEED'
   transferId: number
@@ -156,6 +168,7 @@ type CtlMessage =
   | ManifestMessage
   | PreparingMessage
   | SentMessage
+  | PauseMessage
   | NeedMessage
   | PutMessage
   | PutOkMessage
@@ -167,7 +180,7 @@ const OUR_CAPS: CapsMessage = {
   protocolVersion: 1,
   compression: ['deflate', 'none'],
   maxChunkSize: 1024 * 1024,
-  features: ['cdc', 'browse', 'upload'],
+  features: ['cdc', 'browse', 'upload', 'pause'],
 }
 
 /**
@@ -791,6 +804,8 @@ export async function runFileSender(
 
   const transfers = new Map<number, { manifest: Manifest; bytes: Uint8Array }>()
   let nextTransferId = 1
+  const pausedTransfers = new Set<number>()
+  let stopped = false
   // Starts at the floor and is raised by CAPS, rather than starting at
   // our own ceiling: until the peer has said what it accepts, the only
   // safe assumption is the least it could have said. Costs nothing in
@@ -857,6 +872,8 @@ export async function runFileSender(
       outstanding: Set<number>
       /** Reset by each chunk that lands; firing abandons the upload. */
       stall: ReturnType<typeof setTimeout>
+      /** Held by the Client: silence is what was asked for. */
+      paused?: boolean
     }
   >()
   let nextUploadId = 1
@@ -888,6 +905,7 @@ export async function runFileSender(
     const entry = uploads.get(uploadId)
     if (!entry) return
     clearTimeout(entry.stall)
+    if (entry.paused) return
     entry.stall = setTimeout(() => {
       const still = uploads.get(uploadId)
       const missing = still ? still.outstanding.size : 0
@@ -1081,6 +1099,19 @@ export async function runFileSender(
       return
     }
 
+    if (msg.type === 'PAUSE') {
+      if (msg.transferId !== undefined) {
+        if (msg.paused) pausedTransfers.add(msg.transferId)
+        else pausedTransfers.delete(msg.transferId)
+      }
+      const upload = msg.uploadId === undefined ? undefined : uploads.get(msg.uploadId)
+      if (upload && msg.uploadId !== undefined) {
+        upload.paused = msg.paused
+        touchUpload(msg.uploadId)
+      }
+      return
+    }
+
     if (msg.type === 'PUT') {
       await handlePut(msg)
       return
@@ -1094,6 +1125,8 @@ export async function runFileSender(
       for (const index of msg.indices) {
         const info = entry.manifest.chunks[index]
         if (!info) continue
+        while (pausedTransfers.has(msg.transferId) && !stopped) await new Promise((r) => setTimeout(r, 50))
+        if (stopped) return
         const plaintext = entry.bytes.subarray(info.offset, info.offset + info.length)
 
         let payload = plaintext
@@ -1147,6 +1180,7 @@ export async function runFileSender(
       void ctl.send({ type: 'SHARED_CHANGED' }).catch(() => {})
     },
     stop: () => {
+      stopped = true
       clearInterval(statsTimer)
       unsubscribe()
       channels.data.removeEventListener('message', onUploadChunk)
@@ -1210,7 +1244,14 @@ export interface SendEvent {
 
 export interface ClientSession {
   list: (handle: string) => Promise<DirEntry[]>
-  fetch: (handle: string | undefined, onEvent?: (e: ReceiverEvent) => void) => Promise<ReceivedFile>
+  fetch: (
+    handle: string | undefined,
+    onEvent?: (e: ReceiverEvent) => void,
+    pause?: PauseSwitch,
+  ) => Promise<ReceivedFile>
+
+  /** Whether this Depot knows PAUSE. One that does not would send on regardless. */
+  canPause: boolean
 
   /**
    * protocol.md §5.10 — offer a file to a directory the Depot said is
@@ -1221,6 +1262,7 @@ export interface ClientSession {
     handle: string,
     file: { name: string; bytes: Uint8Array; mime?: string },
     onEvent?: (e: SendEvent) => void,
+    pause?: PauseSwitch,
   ) => Promise<string>
 
   /** The Depot says its shared set changed (§5.9). Returns an unsubscribe. */
@@ -1276,8 +1318,9 @@ export async function openClientSession(
   async function fetch(
     handle: string | undefined,
     onEvent: (e: ReceiverEvent) => void = () => {},
+    pause?: PauseSwitch,
   ): Promise<ReceivedFile> {
-    return receiveFile(channels, keys, ctl, handle, onEvent, negotiatedChunkSize)
+    return receiveFile(channels, keys, ctl, handle, onEvent, negotiatedChunkSize, pause)
   }
 
   function onChanged(handler: () => void): () => void {
@@ -1339,6 +1382,7 @@ export async function openClientSession(
     handle: string,
     file: { name: string; bytes: Uint8Array; mime?: string },
     onEvent: (e: SendEvent) => void = () => {},
+    pause?: PauseSwitch,
   ): Promise<string> {
     const name = validateUploadName(file.name)
     // negotiatedChunkSize is a ceiling, not a target: passing it as the
@@ -1391,8 +1435,18 @@ export async function openClientSession(
       () => (refused = true),
     )
 
+    // The Depot gives up on an upload that goes quiet, so it is told.
+    const sayPaused = (paused: boolean) =>
+      void ctl.send({ type: 'PAUSE', uploadId: reply.uploadId, paused }).catch(() => {})
+    const stopWatching = pause?.onChange(sayPaused)
+    if (pause?.paused) sayPaused(true)
+
     let bytesSent = 0
     for (const index of reply.need) {
+      while (pause?.paused && !refused) {
+        await pause.whileRunning(10_000)
+        patience.restart?.() // nor is this end to give up on the Depot meanwhile
+      }
       const info = manifest.chunks[index]
       if (!info) continue
       if (refused) break // no use sending the rest; the reason is reported below
@@ -1434,6 +1488,7 @@ export async function openClientSession(
       })
     }
 
+    stopWatching?.()
     if (!refused) onEvent({ type: 'saving' })
     const done = await stored.catch(() => {
       // Naming the step: a Depot that dropped every chunk without saying
@@ -1449,6 +1504,7 @@ export async function openClientSession(
   return {
     list,
     fetch,
+    canPause: peerCaps.features?.includes('pause') === true,
     send,
     onChanged,
     onClosed,
@@ -1466,6 +1522,7 @@ async function receiveFile(
   handle: string | undefined,
   onEvent: (e: ReceiverEvent) => void,
   maxChunkSize: number,
+  pause?: PauseSwitch,
 ): Promise<ReceivedFile> {
   const pending = ctl.waitFor(
     (m): m is ManifestMessage | ErrorMessage => m.type === 'MANIFEST' || m.type === 'ERROR',
@@ -1493,175 +1550,196 @@ async function receiveFile(
   // missing. Chunks are cached by their own hash, so anything a previous
   // attempt verified is already good and never crosses the wire again.
   const allHashes = manifest.chunks.map((c) => c.hash)
-  const held = await cachedChunks(allHashes)
-  const needed = manifest.chunks.filter((c) => !held.has(c.hash)).map((c) => c.index)
-
-  let bytesReceived = manifest.chunks
-    .filter((c) => held.has(c.hash))
-    .reduce((sum, c) => sum + c.length, 0)
-
-  if (held.size > 0) {
-    onEvent({
-      type: 'resumed',
-      index: held.size,
-      total: manifest.chunkCount,
-      bytesReceived,
-      bytesTotal: manifest.size,
-    })
+  const letGo = holdChunks(allHashes)
+  try {
+    return await receiveChunks()
+  } finally {
+    letGo()
   }
 
-  if (needed.length > 0) {
-    const outstanding = new Set(needed)
-    const startedAt = performance.now()
-    const alreadyHad = bytesReceived
-    let busyMs = 0
-    let phoneWaitingMs: number | undefined
-    const stopTiming = ctl.onMessage((m) => {
-      if (m.type === 'SENT' && m.transferId === manifest.transferId) phoneWaitingMs = Number(m.waitingMs) || 0
-    })
-    // Written in batches rather than one transaction per chunk: a
-    // 600 MB file is thousands of chunks, and a transaction each would
-    // cost more than the transfer.
-    let pending: Array<[string, Uint8Array]> = []
+  async function receiveChunks(): Promise<ReceivedFile> {
+    const held = await cachedChunks(allHashes)
+    const needed = manifest.chunks.filter((c) => !held.has(c.hash)).map((c) => c.index)
 
-    await new Promise<void>((resolve, reject) => {
-      /*
-       * A stall timer, not a deadline for the whole file.
-       *
-       * This was a single 120s timeout armed when the transfer started
-       * and never touched again, which made it a cap on how long a file
-       * may take rather than a check that anything is still arriving. On
-       * a LAN nothing reaches it. On mobile data it is about 15 MB: a
-       * video transferring perfectly well at a steady rate was killed
-       * part-way through and reported as a timeout.
-       *
-       * The upload direction (§5.10) already had this right — each chunk
-       * resets the window there — so this is the same rule pointed the
-       * other way.
-       */
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const stillWaiting = () => {
-        clearTimeout(timer)
-        timer = setTimeout(() => {
-          channels.data.removeEventListener('message', onMessage)
-          // Whatever arrived is already cached, so the next attempt
-          // starts from here rather than from nothing.
-          void putChunks(pending).finally(() =>
-            reject(
-              new Error(
-                `nothing arrived for ${Math.round(DOWNLOAD_STALL_MS() / 1000)}s with ` +
-                  `${outstanding.size} of ${manifest.chunkCount} chunk(s) still to come`,
+    let bytesReceived = manifest.chunks
+      .filter((c) => held.has(c.hash))
+      .reduce((sum, c) => sum + c.length, 0)
+
+    if (held.size > 0) {
+      onEvent({
+        type: 'resumed',
+        index: held.size,
+        total: manifest.chunkCount,
+        bytesReceived,
+        bytesTotal: manifest.size,
+      })
+    }
+
+    if (needed.length > 0) {
+      const outstanding = new Set(needed)
+      const startedAt = performance.now()
+      const alreadyHad = bytesReceived
+      let busyMs = 0
+      let phoneWaitingMs: number | undefined
+      let stopWatching: (() => void) | undefined
+      const pausedBefore = pause?.pausedMs() ?? 0
+      const stopTiming = ctl.onMessage((m) => {
+        if (m.type === 'SENT' && m.transferId === manifest.transferId) phoneWaitingMs = Number(m.waitingMs) || 0
+      })
+      // Written in batches rather than one transaction per chunk: a
+      // 600 MB file is thousands of chunks, and a transaction each would
+      // cost more than the transfer.
+      let pending: Array<[string, Uint8Array]> = []
+
+      await new Promise<void>((resolve, reject) => {
+        /*
+         * A stall timer, not a deadline for the whole file.
+         *
+         * This was a single 120s timeout armed when the transfer started
+         * and never touched again, which made it a cap on how long a file
+         * may take rather than a check that anything is still arriving. On
+         * a LAN nothing reaches it. On mobile data it is about 15 MB: a
+         * video transferring perfectly well at a steady rate was killed
+         * part-way through and reported as a timeout.
+         *
+         * The upload direction (§5.10) already had this right — each chunk
+         * resets the window there — so this is the same rule pointed the
+         * other way.
+         */
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const stillWaiting = () => {
+          clearTimeout(timer)
+          if (pause?.paused) return // silence is what was asked for
+          timer = setTimeout(() => {
+            channels.data.removeEventListener('message', onMessage)
+            // Whatever arrived is already cached, so the next attempt
+            // starts from here rather than from nothing.
+            void putChunks(pending).finally(() =>
+              reject(
+                new Error(
+                  `nothing arrived for ${Math.round(DOWNLOAD_STALL_MS() / 1000)}s with ` +
+                    `${outstanding.size} of ${manifest.chunkCount} chunk(s) still to come`,
+                ),
               ),
-            ),
-          )
-        }, DOWNLOAD_STALL_MS())
-      }
-      stillWaiting()
+            )
+          }, DOWNLOAD_STALL_MS())
+        }
+        stillWaiting()
+        const sayPaused = (paused: boolean) => {
+          stillWaiting()
+          void ctl.send({ type: 'PAUSE', transferId: manifest.transferId, paused }).catch(() => {})
+        }
+        stopWatching = pause?.onChange(sayPaused)
+        if (pause?.paused) sayPaused(true)
 
-      function finish() {
-        clearTimeout(timer)
-        channels.data.removeEventListener('message', onMessage)
-        void putChunks(pending).then(resolve, reject)
-      }
+        function finish() {
+          clearTimeout(timer)
+          channels.data.removeEventListener('message', onMessage)
+          void putChunks(pending).then(resolve, reject)
+        }
 
-      function onMessage(ev: MessageEvent) {
-        void (async () => {
-          try {
-            const raw = new Uint8Array(ev.data as ArrayBuffer)
-            const workStarted = performance.now()
-            const decoded = await decodeChunkFrame(keys.kD2C, Direction.DepotToClient, raw)
-            if (decoded.transferId !== manifest.transferId) return
-            const info = manifest.chunks[decoded.chunkIndex]
-            if (!info || !outstanding.has(decoded.chunkIndex)) return
+        function onMessage(ev: MessageEvent) {
+          void (async () => {
+            try {
+              const raw = new Uint8Array(ev.data as ArrayBuffer)
+              const workStarted = performance.now()
+              const decoded = await decodeChunkFrame(keys.kD2C, Direction.DepotToClient, raw)
+              if (decoded.transferId !== manifest.transferId) return
+              const info = manifest.chunks[decoded.chunkIndex]
+              if (!info || !outstanding.has(decoded.chunkIndex)) return
 
-            const plaintext = decoded.compressed ? await decompress(decoded.plaintext, info.length) : decoded.plaintext
-            const hash = await hashBytes(plaintext)
-            if (hash !== info.hash) {
-              onEvent({ type: 'chunk-invalid', index: decoded.chunkIndex })
-              return
+              const plaintext = decoded.compressed ? await decompress(decoded.plaintext, info.length) : decoded.plaintext
+              const hash = await hashBytes(plaintext)
+              if (hash !== info.hash) {
+                onEvent({ type: 'chunk-invalid', index: decoded.chunkIndex })
+                return
+              }
+
+              outstanding.delete(decoded.chunkIndex)
+              pending.push([info.hash, plaintext])
+              busyMs += performance.now() - workStarted
+              // Something arrived, so the link is alive: start the window
+              // again rather than counting down towards a file's size.
+              stillWaiting()
+              bytesReceived += info.length
+              onEvent({
+                type: 'chunk-received',
+                index: decoded.chunkIndex,
+                total: manifest.chunkCount,
+                bytesReceived,
+                bytesTotal: manifest.size,
+              })
+
+              if (pending.length >= 64) {
+                const batch = pending
+                pending = []
+                await putChunks(batch)
+              }
+              if (outstanding.size === 0) finish()
+            } catch (err) {
+              clearTimeout(timer)
+              channels.data.removeEventListener('message', onMessage)
+              reject(err instanceof Error ? err : new Error(String(err)))
             }
+          })()
+        }
 
-            outstanding.delete(decoded.chunkIndex)
-            pending.push([info.hash, plaintext])
-            busyMs += performance.now() - workStarted
-            // Something arrived, so the link is alive: start the window
-            // again rather than counting down towards a file's size.
-            stillWaiting()
-            bytesReceived += info.length
-            onEvent({
-              type: 'chunk-received',
-              index: decoded.chunkIndex,
-              total: manifest.chunkCount,
-              bytesReceived,
-              bytesTotal: manifest.size,
-            })
+        channels.data.addEventListener('message', onMessage)
 
-            if (pending.length >= 64) {
-              const batch = pending
-              pending = []
-              await putChunks(batch)
-            }
-            if (outstanding.size === 0) finish()
-          } catch (err) {
+        // Asked for only once something is listening for the answer.
+        void ctl
+          .send({ type: 'NEED', transferId: manifest.transferId, indices: needed })
+          .catch((err: unknown) => {
             clearTimeout(timer)
             channels.data.removeEventListener('message', onMessage)
             reject(err instanceof Error ? err : new Error(String(err)))
-          }
-        })()
-      }
-
-      channels.data.addEventListener('message', onMessage)
-
-      // Asked for only once something is listening for the answer.
-      void ctl
-        .send({ type: 'NEED', transferId: manifest.transferId, indices: needed })
-        .catch((err: unknown) => {
-          clearTimeout(timer)
-          channels.data.removeEventListener('message', onMessage)
-          reject(err instanceof Error ? err : new Error(String(err)))
-        })
-    }).finally(stopTiming)
-    onEvent({
-      type: 'timing',
-      timing: {
-        bytes: bytesReceived - alreadyHad,
-        totalMs: performance.now() - startedAt,
-        browserBusyMs: busyMs,
-        phoneWaitingMs,
-      },
-    })
-  }
-  onEvent({ type: 'saving' })
-
-  // Assembled as Blob parts and hashed incrementally, so a large file is
-  // never held in one contiguous buffer. A 600 MB video would otherwise
-  // need that buffer plus the Blob's own copy.
-  const s = await sodium()
-  const hashState = s.crypto_generichash_init(null, 32)
-  // Folded into Blobs as it goes: a Blob's bytes can live outside the
-  // page's memory, where thousands of loose arrays cannot.
-  const parts: Blob[] = []
-  let loose: BlobPart[] = []
-  let looseBytes = 0
-  for (const info of manifest.chunks) {
-    const chunk = await getChunk(info.hash)
-    if (!chunk) throw new Error(`missing chunk ${info.index} after all chunks reported received`)
-    s.crypto_generichash_update(hashState, chunk)
-    loose.push(chunk.slice())
-    looseBytes += chunk.length
-    if (looseBytes >= 32 * 1024 * 1024) {
-      parts.push(new Blob(loose))
-      loose = []
-      looseBytes = 0
+          })
+      }).finally(() => {
+        stopTiming()
+        stopWatching?.()
+      })
+      onEvent({
+        type: 'timing',
+        timing: {
+          bytes: bytesReceived - alreadyHad,
+          totalMs: performance.now() - startedAt - ((pause?.pausedMs() ?? 0) - pausedBefore),
+          browserBusyMs: busyMs,
+          phoneWaitingMs,
+        },
+      })
     }
+    onEvent({ type: 'saving' })
+
+    // Assembled as Blob parts and hashed incrementally, so a large file is
+    // never held in one contiguous buffer. A 600 MB video would otherwise
+    // need that buffer plus the Blob's own copy.
+    const s = await sodium()
+    const hashState = s.crypto_generichash_init(null, 32)
+    // Folded into Blobs as it goes: a Blob's bytes can live outside the
+    // page's memory, where thousands of loose arrays cannot.
+    const parts: Blob[] = []
+    let loose: BlobPart[] = []
+    let looseBytes = 0
+    for (const info of manifest.chunks) {
+      const chunk = await getChunk(info.hash)
+      if (!chunk) throw new Error(`missing chunk ${info.index} after all chunks reported received`)
+      s.crypto_generichash_update(hashState, chunk)
+      loose.push(chunk.slice())
+      looseBytes += chunk.length
+      if (looseBytes >= 32 * 1024 * 1024) {
+        parts.push(new Blob(loose))
+        loose = []
+        looseBytes = 0
+      }
+    }
+    const fileHash = toBase64(s.crypto_generichash_final(hashState, 32))
+    if (fileHash !== manifest.fileHash) throw new Error('whole-file hash mismatch after reassembly')
+
+    // Delivered, so the cache has done its job. Holding on to the contents
+    // of a file that has already been handed over would make this browser a
+    // copy of the Depot, which is exactly what the product does not do.
+    await dropChunks(allHashes)
+
+    return { name: manifest.name, size: manifest.size, blob: new Blob([...parts, ...loose]) }
   }
-  const fileHash = toBase64(s.crypto_generichash_final(hashState, 32))
-  if (fileHash !== manifest.fileHash) throw new Error('whole-file hash mismatch after reassembly')
-
-  // Delivered, so the cache has done its job. Holding on to the contents
-  // of a file that has already been handed over would make this browser a
-  // copy of the Depot, which is exactly what the product does not do.
-  await dropChunks(allHashes)
-
-  return { name: manifest.name, size: manifest.size, blob: new Blob([...parts, ...loose]) }
 }
