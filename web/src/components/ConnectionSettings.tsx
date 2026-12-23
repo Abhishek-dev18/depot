@@ -111,7 +111,7 @@ export function ConnectionSettings({
         <button
           className="wnav-action"
           disabled={usage === null}
-          onClick={() => void clearAllCached().then(readUsage)}
+          onClick={() => void clearAllCached().catch(() => {}).then(readUsage)}
           title="Also drops the pieces kept to resume an interrupted download"
         >
           Clear cache

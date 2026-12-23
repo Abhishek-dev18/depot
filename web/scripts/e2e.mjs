@@ -407,8 +407,32 @@ await client.evaluate(() => {
     if (t && window.__popup.at(-1) !== t) window.__popup.push(t)
   }).observe(document.body, { childList: true, subtree: true, characterData: true })
 })
+// Pauses it the moment it can be: on one machine it is over in half a second.
+await client.evaluate(() => {
+  const ob = new MutationObserver(() => {
+    const b = document.querySelector('.xpause')
+    if (!b || !/left/.test(document.querySelector('.xfer .xm').innerText)) return
+    ob.disconnect()
+    b.click()
+  })
+  ob.observe(document.body, { childList: true, subtree: true })
+})
 const saved = client.waitForEvent('download', { timeout: 90000 })
 await client.locator('.dlg-go').click()
+await client.waitForFunction(() => document.querySelector('.xpause')?.textContent === 'RESUME', null, { timeout: 30000 })
+await client.waitForTimeout(1500) // what was already on its way lands
+const card = () => client.locator('.xfer').innerText().then((t) => t.replace(/\s+/g, ' '))
+const heldAt = await card()
+await client.waitForTimeout(1500)
+log('paused:', JSON.stringify(heldAt), heldAt === (await card()) && /Paused/.test(heldAt) && !/100%/.test(heldAt) ? '✓ nothing moves' : '✗ STILL MOVING')
+await client.screenshot({ path: '/tmp/client-paused.png' })
+// Cleared in the middle of a download: the list goes at once, and the
+// download keeps the pieces it already has.
+if ((await client.locator('.received-clear').count()) === 0) throw new Error('nothing to clear')
+await client.click('.received-clear')
+await client.waitForTimeout(100)
+log('CLEAR ALL during a download:', (await client.locator('.received-row').count()) === 0 ? '✓ emptied at once' : '✗ STILL LISTED')
+await client.locator('.xpause').click()
 const onDisk = await saved
 log('one click saved it:', onDisk.suggestedFilename(), statSync(await onDisk.path()).size,
   statSync(await onDisk.path()).size === 52_000_000 ? '✓ whole' : '✗ WRONG SIZE')
@@ -416,10 +440,10 @@ const bigActs = await client.locator('.received-row').filter({ hasText: 'huge.tx
 log('its actions once here:', JSON.stringify(bigActs), bigActs.join() === 'DOWNLOAD' ? '✓ no preview offered' : '✗')
 
 const popup = await client.evaluate(() => window.__popup)
-const stages = [/^Preparing file… /, /B\/s .* left .* eta$/, /^Checking and saving…$/]
+const stages = [/^Preparing file… /, / left .* eta PAUSE$/, /^Checking and saving…$/]
 const at = stages.map((s) => popup.findIndex((t) => s.test(t)))
 log('the popup said:', JSON.stringify(at.map((i) => popup[i])),
-  at.every((i, n) => i >= 0 && (n === 0 || i > at[n - 1])) ? '✓ preparing, speed, saving' : '✗ ' + JSON.stringify(popup.slice(0, 20)))
+  at.every((i, n) => i >= 0 && (n === 0 || i > at[n - 1])) ? '✓ preparing, moving, saving' : '✗ ' + JSON.stringify(popup.slice(0, 20)))
 log('the log says why it was that fast:',
   JSON.stringify(await client.evaluate(() => document.body.textContent.match(/52\.0 MB in [^)]*\)/)?.[0])))
 
@@ -754,6 +778,10 @@ const box = await client.evaluate(() => {
   return { viewport: { w: innerWidth, h: innerHeight }, nav: r('.wnav'), side: r('.side'), main: r('.main') }
 })
 log('layout:', JSON.stringify(box))
+log('side panel:', JSON.stringify(await client.locator('.side button').evaluateAll((b) => b.map((x) => x.title))))
+await client.screenshot({ path: '/tmp/client-rail.png' })
+await client.setViewportSize({ width: 390, height: 780 })
+await client.screenshot({ path: '/tmp/client-narrow.png' })
 
 await browser.close()
 log('done')

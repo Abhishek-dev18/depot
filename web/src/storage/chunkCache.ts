@@ -42,6 +42,28 @@ async function usingIdb(): Promise<boolean> {
   return backend === 'idb'
 }
 
+/**
+ * Chunks of downloads under way, which clearing must leave alone: they are
+ * half of a file that is about to be put together, and without them it
+ * failed at the very end. Dropped as usual once it is.
+ */
+const inUse = new Map<string, number>()
+
+/** Protects these until the returned function is called. */
+export function holdChunks(hashes: string[]): () => void {
+  for (const h of hashes) inUse.set(h, (inUse.get(h) ?? 0) + 1)
+  let held = true
+  return () => {
+    if (!held) return
+    held = false
+    for (const h of hashes) {
+      const n = (inUse.get(h) ?? 1) - 1
+      if (n > 0) inUse.set(h, n)
+      else inUse.delete(h)
+    }
+  }
+}
+
 /** Which of these chunks this browser already holds. */
 export async function cachedChunks(hashes: string[]): Promise<Set<string>> {
   if (hashes.length === 0) return new Set()
@@ -73,18 +95,17 @@ export async function dropChunks(hashes: string[]): Promise<void> {
   for (const hash of hashes) memory.delete(hash)
 }
 
-/** Test seam: forget which backend was chosen and empty the in-memory one. */
-/** Drops every chunk held for resuming, whatever download it came from. */
+/** Drops every chunk held for resuming, except a download now under way. */
 export async function clearChunkCache(): Promise<void> {
-  memory.clear()
-  try {
-    if (await usingIdb()) await idbDeleteMany(await idbKeysWithPrefix(PREFIX))
-  } catch {
-    // Nothing to do — storage that cannot be read cannot be cleared either.
-  }
+  for (const hash of [...memory.keys()]) if (!inUse.has(hash)) memory.delete(hash)
+  if (!(await usingIdb())) return
+  const keys = await idbKeysWithPrefix(PREFIX)
+  await idbDeleteMany(keys.filter((k) => !inUse.has(k.slice(PREFIX.length))))
 }
 
+/** Test seam: forget which backend was chosen and empty the in-memory one. */
 export function resetChunkCacheForTests(): void {
   backend = null
   memory.clear()
+  inUse.clear()
 }
