@@ -37,6 +37,8 @@ class DataChannels(
     val ctl: DataChannel,
     val data: DataChannel,
     val connectionType: ConnectionType,
+    /** The largest message both ends will take: see MessageSize.kt. */
+    val maxMessageBytes: Int = ASSUMED_MAX_MESSAGE,
 ) {
     fun close() {
         // Order matters: the channels reference the connection.
@@ -170,7 +172,13 @@ object WebRtc {
                 ctl.awaitOpen()
                 data.awaitOpen()
 
-                DataChannels(pc, ctl, data, pc.resolveConnectionType())
+                DataChannels(
+                    pc,
+                    ctl,
+                    data,
+                    pc.resolveConnectionType(),
+                    minOf(maxMessageBytes(offerSdp), maxMessageBytes(answer.description)),
+                )
             }
         } catch (e: Exception) {
             pc.close()

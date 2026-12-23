@@ -1,6 +1,6 @@
 # Depot Protocol Specification
 
-**Version:** 0.14 (draft)
+**Version:** 0.15 (draft)
 **Status:** Implemented on both sides
 **Scope:** Device pairing, session establishment, encrypted transport, browsing, revocation.
 
@@ -441,7 +441,8 @@ the implementation would like to build.** SCTP negotiates a maximum message size
 and enforces it — a browser throws, and libwebrtc returns false without a word —
 so a peer MUST advertise the smaller of its own ceiling and the figure its data
 channel reports, and MUST NOT build a frame larger than the result. Where the
-negotiated figure cannot be read, 64 KB is the value RFC 8831 §6.6 requires every
+negotiated figure cannot be read — from the API, or from `a=max-message-size` in
+the two SDPs — 64 KB is the value RFC 8831 §6.6 requires every
 implementation to handle and is therefore the largest that is safe to assume. A
 very large reported figure should not be taken at face value: implementations
 disagree about fragmenting messages that far, and chunks past 256 KB buy little.
@@ -476,6 +477,10 @@ Rules to prevent oscillation, all mandatory:
 - Discrete steps only, one step per adjustment
 - Minimum 5 s cooldown between adjustments
 - Hysteresis: different thresholds for stepping up vs down
+
+A file of 32 MB or more MAY use the largest size `CAPS` allows whatever the link.
+Its `MANIFEST` has to cross before its first chunk, and at small sizes that list
+alone is many megabytes.
 
 ### 5.6 Compression
 
@@ -571,6 +576,19 @@ Pieces of different messages may interleave. A receiver SHOULD bound what it
 gathers — the implementations refuse anything past 48 MB and hold at most four
 messages part-gathered — and each piece is still its own frame, with its own
 counter and replay check.
+
+**`PREPARING` and `SENT` — a Depot saying what it is doing.** Both are advisory,
+and a Client that knows neither ignores them. Building a `MANIFEST` means
+reading the whole file, which takes seconds a gigabyte, so while it does a Depot
+SHOULD send `{type: "PREPARING", handle, bytesDone, bytesTotal}` about twice a
+second, with `handle` left out when `REQUEST_FILE` had none. After the last chunk
+a `NEED` asked for it sends `{type: "SENT", transferId, waitingMs}`, where
+`waitingMs` is how long it stood with a chunk ready and no room to send it. That
+is the one figure that tells a slow connection from a slow phone.
+
+A Client waiting for a `MANIFEST` MUST measure silence and not the whole step:
+any control frame, a `PART` included, starts the wait again. The same goes for
+`PUT_DONE`, whose wait begins at the last chunk sent.
 
 **`REJECTED` (§4.2).** Sent by the Depot over the same relay route as
 `CHALLENGE`, carrying its reason in the payload.
@@ -964,6 +982,7 @@ whoever builds the Android app against this spec.
 | 0.5 | 2026-09-19 | Add `SHARED_CHANGED` (§5.9): a Depot tells a connected Client its listing is stale rather than leaving it showing a snapshot from when it connected. Advisory and payload-free — the Client re-issues `LIST`. |
 | 0.6 | 2026-09-19 | §5.9: require handles to be stable within a session and to name a file rather than a slot, so a Client can recognise what it already holds and stop fetching the same bytes twice. Both Depot implementations were re-minting on every listing. |
 | 0.7 | 2026-09-20 | §5.9: add the optional, advisory `mime` to a listing entry. Advisory only — a Client may use it to pick among renderers it would already have used, never to parse something it otherwise would not. Added because providers return display names with no extension, leaving a Client unable to identify perfectly ordinary photographs. |
+| 0.15 | 2026-12-24 | §5.8: add the advisory `PREPARING` and `SENT`, and require waits for `MANIFEST` and `PUT_DONE` to measure silence. A phone had twenty seconds in all to read a file and deliver its `MANIFEST`, so a file of a gigabyte or two never started on mobile data. §5.4: the Depot reads the negotiated message size from the SDP instead of assuming 64 KB. §5.5: large files use the largest chunks allowed. Compatible both ways with 0.14. |
 | 0.14 | 2026-09-25 | §5.8: `PART`, so a control message larger than one data-channel message — the `MANIFEST` of a file of a hundred megabytes or so, the `LIST_OK` of a folder of a few thousand files — is sent in pieces instead of refused by the channel. Chunks were already fitted to SCTP's limit; the messages describing them were not. §4: the Depot signs CHALLENGE (`depotSig`) and the Client verifies it against the stored `depotId` before answering. Nothing in §4 authenticated the Depot before — the session keys are ephemeral-only — so whatever answered a `connect` could complete the handshake and collect what the user sent. §7.1: `register` is proved with a signature over a nonce Signal issues, so knowing a `depotId` no longer lets anyone push the Depot off Signal or revoke its Clients there. Not backwards compatible: Client, Depot and Signal must all be at 0.14. |
 | 0.13 | 2026-09-24 | §7.1: a Depot MUST be listening before it sends `register`. On a runtime that reads its socket on another thread a message can arrive between the two, and the first `incoming` after a registration — prompt since `watch` — was being dropped, costing twenty to thirty seconds on every phone reconnection and never reproducing on the JavaScript Depot. §5.10: what bounds an upload is storage, not memory, and a Depot should gather one on disk and refuse up front when there is no room. |
 | 0.12 | 2026-09-23 | §7.1: add `watch` / `depot_online`, so a Client waiting for a Depot is told the moment it registers instead of asking again on a timer. No polling interval is both immediate and cheap, and the one in use left someone watching a failure screen for half a minute after switching their phone on. Polling stays as the fallback for a notice that goes missing. §5.10: a reservation that is not filled MUST be released — where reserving means creating the file, every failed upload was leaving an empty one behind that still held its name. |

@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Reading the Client's pairing QR (§3.1). -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Held only while a file is moving, so it does not slow down or stop with the screen off. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <!-- Staying reachable while the app is not in the foreground. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

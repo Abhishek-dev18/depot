@@ -399,6 +399,14 @@ const refusal = await client.evaluate(() => ({
 log('clicking its name:', JSON.stringify(refusal),
   refusal.title === 'Too big to preview' && refusal.offers.includes('Download') ? '✓' : '✗ WRONG REFUSAL')
 await client.screenshot({ path: '/tmp/client-toobig.png' })
+// Every wording the popup goes through, read as it is drawn.
+await client.evaluate(() => {
+  window.__popup = []
+  new MutationObserver(() => {
+    const t = document.querySelector('.xfer .xm')?.innerText.replace(/\s+/g, ' ')
+    if (t && window.__popup.at(-1) !== t) window.__popup.push(t)
+  }).observe(document.body, { childList: true, subtree: true, characterData: true })
+})
 const saved = client.waitForEvent('download', { timeout: 90000 })
 await client.locator('.dlg-go').click()
 const onDisk = await saved
@@ -406,6 +414,14 @@ log('one click saved it:', onDisk.suggestedFilename(), statSync(await onDisk.pat
   statSync(await onDisk.path()).size === 52_000_000 ? '✓ whole' : '✗ WRONG SIZE')
 const bigActs = await client.locator('.received-row').filter({ hasText: 'huge.txt' }).locator('.received-act').allInnerTexts()
 log('its actions once here:', JSON.stringify(bigActs), bigActs.join() === 'DOWNLOAD' ? '✓ no preview offered' : '✗')
+
+const popup = await client.evaluate(() => window.__popup)
+const stages = [/^Preparing file… /, /B\/s .* left .* eta$/, /^Checking and saving…$/]
+const at = stages.map((s) => popup.findIndex((t) => s.test(t)))
+log('the popup said:', JSON.stringify(at.map((i) => popup[i])),
+  at.every((i, n) => i >= 0 && (n === 0 || i > at[n - 1])) ? '✓ preparing, speed, saving' : '✗ ' + JSON.stringify(popup.slice(0, 20)))
+log('the log says why it was that fast:',
+  JSON.stringify(await client.evaluate(() => document.body.textContent.match(/52\.0 MB in [^)]*\)/)?.[0])))
 
 // --- a preview that cannot decode must say so ------------------------
 await offerOnly('/tmp/broken.jpg')

@@ -145,11 +145,13 @@ fun chunkStream(input: InputStream, params: CdcParams, sink: (ByteArray) -> Unit
  * every fetch after that was refused.
  *
  * So the ceiling caps the maximum, and the average follows it down
- * rather than the other way about.
+ * rather than the other way about. To half the maximum and not a quarter,
+ * as on the web side: cutting off the longest pieces costs nothing here,
+ * and a quarter doubles how many there are to list, hash and send.
  */
 fun cdcParamsForAvg(avgSize: Int, ceiling: Int = Int.MAX_VALUE): CdcParams {
     val maxSize = minOf(avgSize.toLong() * 4, ceiling.toLong()).toInt()
-    val avg = maxOf(1, minOf(avgSize, maxSize / 4))
+    val avg = maxOf(1, minOf(avgSize, maxSize / 2))
     return CdcParams(
         // The 1 KB floor the original carried, but never above the
         // maximum — a ceiling small enough to squeeze them together

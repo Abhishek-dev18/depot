@@ -31,6 +31,7 @@ import com.depot.app.transport.SessionKeys
 import com.depot.app.transport.TransferCallbacks
 import com.depot.app.transport.TurnConfig
 import com.depot.app.transport.WebRtc
+import com.depot.app.transport.holdForTransfer
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -301,6 +302,7 @@ private suspend fun handleIncoming(
             // walks off its Wi-Fi mid-session more often than it opens a
             // new one.
             network = { Network.effective(context, Settings.network(context)) },
+            hold = { holdForTransfer(context) },
             cb = object : TransferCallbacks {
                 override fun onManifestSent(transferId: Int, chunkCount: Int) {
                     cb.onStatus("offering $chunkCount chunk(s)")

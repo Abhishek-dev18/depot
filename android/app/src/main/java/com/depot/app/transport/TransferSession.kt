@@ -11,41 +11,42 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.produce
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.webrtc.DataChannel
 
 class SessionKeys(val kC2D: ByteArray, val kD2C: ByteArray)
 
 /** protocol.md §5.4 — the intersection of both CAPS governs the session. */
-/**
- * What a single message on a data channel may carry, less the frame
- * wrapped around it (§5.3 header plus the AEAD tag).
- *
- * SCTP negotiates this in the SDP and it is a hard limit, not a
- * suggestion — and libwebrtc enforces it by returning false from send()
- * rather than raising, so an oversized frame vanishes and the transfer
- * simply stops. That is what a download stalling at a few percent was.
- *
- * 64 KB because RFC 8831 §6.6 requires every implementation to handle at
- * least that much, and libwebrtc's Java API does not expose the figure
- * actually negotiated. Claiming more than can be guaranteed is what
- * caused this; claiming what is guaranteed costs a little throughput and
- * works. If the negotiated value ever becomes readable from here, this
- * can rise to meet it — CAPS already takes the smaller of the two ends.
- */
-private const val SAFE_MESSAGE_BYTES = 64 * 1024
 private const val CHUNK_FRAME_OVERHEAD = 10 + 16
-private const val MAX_CHUNK_BYTES = SAFE_MESSAGE_BYTES - CHUNK_FRAME_OVERHEAD
+
+/** Until the peer's CAPS says otherwise: what any channel carries. */
+private const val MIN_CHUNK_CEILING = ASSUMED_MAX_MESSAGE - CHUNK_FRAME_OVERHEAD
+
+/** From this size up, pieces are as large as the channel takes. */
+private const val LARGE_FILE_BYTES = 32L * 1024 * 1024
+
+/** How often a Client is told how far through reading a file this is. */
+private const val PREPARING_EVERY_MS = 500L
+
+/** How often progress is reported on this phone's own screen. */
+private const val PROGRESS_EVERY_MS = 100L
+
+/** Pieces read, packed and sealed ahead of the one being sent. */
+private const val PIECES_AHEAD = 8
 
 private val OUR_CAPS = JSONObject()
     .put("type", "CAPS")
     .put("protocolVersion", 1)
     .put("compression", org.json.JSONArray(listOf("deflate", "none")))
-    .put("maxChunkSize", MAX_CHUNK_BYTES)
     .put("features", org.json.JSONArray(listOf("cdc", "browse", "upload")))
 
 /**
@@ -54,7 +55,7 @@ private val OUR_CAPS = JSONObject()
  * mark keeps memory flat and lets the transfer track the actual link speed.
  */
 private const val BUFFER_HIGH_WATER = 4L * 1024 * 1024
-private const val BUFFER_LOW_WATER = 1L * 1024 * 1024
+private const val BUFFER_LOW_WATER = 2L * 1024 * 1024
 
 /**
  * The encrypted `ctl` channel (protocol.md §5.3). Each side encrypts with
@@ -102,10 +103,22 @@ class CtlCodec(
         // answer requests and from whichever thread picks a file, so
         // that overtaking is not hypothetical.
         //
-        // Every PART of one message goes out under the same hold, so
-        // another message's pieces cannot land between them.
-        synchronized(sendLock) {
-            for (piece in ctlParts(plaintext, nextPartId++)) {
+        // Held per frame and not per message. A list of pieces can be
+        // megabytes, and this side has to wait for room to send it: the
+        // channel refuses more once enough is queued. The
+        // receiver gathers PARTs by id, so another message in between is
+        // no trouble, and is not made to wait.
+        val pieces = ctlParts(plaintext, synchronized(sendLock) { nextPartId++ })
+        for (piece in pieces) {
+            if (pieces.size > 1) {
+                while (
+                    channel.state() == DataChannel.State.OPEN &&
+                    channel.bufferedAmount() > CTL_BUFFER_HIGH_WATER
+                ) {
+                    Thread.sleep(10)
+                }
+            }
+            synchronized(sendLock) {
                 val frame = encodeCtlFrame(sendKey, sendDirection, sendCounter.getAndIncrement(), piece)
                 // Same reason as the chunk path: a refusal here is silent
                 // unless it is looked at, and a dropped ctl message is a
@@ -147,6 +160,7 @@ class CtlCodec(
 
     private companion object {
         const val REPLAY_WINDOW = 1024L
+        const val CTL_BUFFER_HIGH_WATER = 1L * 1024 * 1024
     }
 }
 
@@ -216,8 +230,13 @@ class FileSender(
      * about compression this side already makes — see §5.6.
      */
     private val network: () -> NetworkState = { NetworkState.Unknown },
+    /** Called as a transfer starts; what it returns is called as it ends. */
+    private val hold: () -> (() -> Unit) = { {} },
 ) {
     private val ctl = CtlCodec(channels.ctl, keys, isDepot = true)
+
+    /** The largest piece this connection carries, either way (§5.4). */
+    private val ourMaxChunkSize = channels.maxMessageBytes - CHUNK_FRAME_OVERHEAD
     // Every ctl message is handled in its own coroutine, so everything
     // here is touched concurrently.
     private val transfers = java.util.concurrent.ConcurrentHashMap<Int, Pair<Manifest, ServableFile>>()
@@ -241,6 +260,7 @@ class FileSender(
         val size: Long,
         /** Where the bytes gather until the whole file has verified. */
         val part: java.io.File,
+        val letGo: () -> Unit,
     ) {
         val out = java.io.RandomAccessFile(part, "rw").apply { setLength(size) }
         val outstanding = java.util.Collections.synchronizedSet(chunks.map { it.index }.toMutableSet())
@@ -249,6 +269,7 @@ class FileSender(
         fun discard() {
             runCatching { out.close() }
             part.delete()
+            letGo()
         }
 
         /** Reset by each chunk that lands; firing gives the name back. */
@@ -280,7 +301,7 @@ class FileSender(
      * is willing to take.
      */
     @Volatile
-    private var peerMaxChunkSize = MAX_CHUNK_BYTES
+    private var peerMaxChunkSize = MIN_CHUNK_CEILING
     private val chunkSizer = AdaptiveChunkSize()
     private var sampler: Job? = null
 
@@ -311,6 +332,7 @@ class FileSender(
         val net = network()
         ctl.send(
             JSONObject(OUR_CAPS.toString())
+                .put("maxChunkSize", ourMaxChunkSize)
                 .put("network", net.type.wireName())
                 .put("metered", net.metered),
         )
@@ -345,7 +367,7 @@ class FileSender(
         val type = msg.optString("type")
         try {
             when (type) {
-                "CAPS" -> peerMaxChunkSize = msg.optInt("maxChunkSize", MAX_CHUNK_BYTES)
+                "CAPS" -> peerMaxChunkSize = msg.optInt("maxChunkSize", MIN_CHUNK_CEILING)
                 "LIST" -> handleList(msg)
                 "REQUEST_FILE" -> handleRequestFile(msg)
                 "NEED" -> handleNeed(msg)
@@ -398,18 +420,42 @@ class FileSender(
         }
         val transferId = nextTransferId.getAndIncrement()
         // CAPS bounds this, and is never waited for: see peerMaxChunkSize.
-        val maxChunkSize = minOf(OUR_CAPS.getInt("maxChunkSize"), peerMaxChunkSize)
+        val maxChunkSize = minOf(ourMaxChunkSize, peerMaxChunkSize)
         // §5.5 picks the target size; CAPS bounds it. The manifest
         // carries the real lengths either way, so the two sides never have
         // to agree about sizing — only about what was actually sent.
-        val avgSize = minOf(chunkSizer.current(), maxChunkSize)
+        //
+        // A large file takes the largest there is whatever the link: the
+        // list of its pieces has to cross before the first of them, and
+        // at small sizes that list alone is many megabytes.
+        val avgSize = if (file.size >= LARGE_FILE_BYTES) maxChunkSize else minOf(chunkSizer.current(), maxChunkSize)
         // The ceiling, not just the average: see cdcParamsForAvg.
-        val manifest = buildManifestStreaming(
-            transferId,
-            file.name,
-            cdcParamsForAvg(avgSize, maxChunkSize),
-            file.openStream,
-        )
+        var lastSaidAt = System.currentTimeMillis()
+        val letGo = hold()
+        val manifest = try {
+            buildManifestStreaming(
+                transferId,
+                file.name,
+                cdcParamsForAvg(avgSize, maxChunkSize),
+                onProgress = { done ->
+                    // Reading a large file takes a while. A Client told
+                    // nothing takes a busy phone for one that has gone.
+                    val now = System.currentTimeMillis()
+                    if (now - lastSaidAt >= PREPARING_EVERY_MS) {
+                        lastSaidAt = now
+                        val preparing = JSONObject()
+                            .put("type", "PREPARING")
+                            .put("bytesDone", done)
+                            .put("bytesTotal", file.size)
+                        handle?.let { preparing.put("handle", it) }
+                        ctl.send(preparing)
+                    }
+                },
+                openStream = file.openStream,
+            )
+        } finally {
+            letGo()
+        }
         // Bounded, because a manifest is not small: one entry per chunk,
         // each with a hash, so a 600 MB file is hundreds of them. Held
         // for the life of the connection they accumulate one browse at a
@@ -486,7 +532,7 @@ class FileSender(
                 ctl.send(err("chunk $i does not follow the one before it"))
                 return
             }
-            if (length > OUR_CAPS.getInt("maxChunkSize")) {
+            if (length > ourMaxChunkSize) {
                 ctl.send(err("chunk $i is larger than CAPS agreed"))
                 return
             }
@@ -515,7 +561,7 @@ class FileSender(
             ctl.send(err("could not make room for that file"))
             return
         }
-        uploads[uploadId] = Upload(wanted, fileHash, target, reserved, size, part)
+        uploads[uploadId] = Upload(wanted, fileHash, target, reserved, size, part, hold())
         touchUpload(uploadId)
         cb.onUploadStarted(reserved, wanted.size)
 
@@ -589,7 +635,7 @@ class FileSender(
             fail(e.message ?: "could not write the file")
             return
         }
-        upload.part.delete()
+        upload.discard()
         ctl.send(
             JSONObject().put("type", "PUT_DONE").put("uploadId", uploadId).put("name", upload.reserved),
         )
@@ -651,6 +697,7 @@ class FileSender(
 
     private fun err(message: String) = JSONObject().put("type", "ERROR").put("message", message)
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun handleNeed(msg: JSONObject) {
         val transferId = msg.optInt("transferId", -1)
         val entry = transfers[transferId] ?: return
@@ -668,48 +715,75 @@ class FileSender(
             .sorted()
 
         var bytesSent = 0L
-        file.openStream().use { stream ->
-            var position = 0L
-            for (index in wanted) {
-                val info = manifest.chunks[index]
-                skipTo(stream, position, info.offset)
-                val plaintext = ByteArray(info.length)
-                readFully(stream, plaintext)
-                position = info.offset + info.length
-
-                var payload = plaintext
-                var compressed = false
-                if (shouldCompress(plaintext)) {
-                    val packed = compress(plaintext)
-                    // Only worth it if it actually got smaller.
-                    if (packed.size < plaintext.size) {
-                        payload = packed
-                        compressed = true
+        var waitedNanos = 0L
+        var lastShownAt = 0L
+        val letGo = hold()
+        try {
+            coroutineScope {
+                // Getting pieces ready is a job of its own, so that the
+                // next is waiting whenever the channel has room. Done in
+                // turn, the link sat idle while each was read and sealed.
+                val ready = produce(Dispatchers.Default, capacity = PIECES_AHEAD) {
+                    file.openStream().use { stream ->
+                        var position = 0L
+                        for (index in wanted) {
+                            val info = manifest.chunks[index]
+                            val plaintext = ByteArray(info.length)
+                            withContext(Dispatchers.IO) {
+                                skipTo(stream, position, info.offset)
+                                readFully(stream, plaintext)
+                            }
+                            position = info.offset + info.length
+                            send(ReadyPiece(index, info.length, seal(transferId, index, plaintext)))
+                        }
                     }
                 }
 
-                val frame = encodeChunkFrame(
-                    keys.kD2C,
-                    Direction.DEPOT_TO_CLIENT,
-                    EncodedChunk(transferId, index, payload, compressed),
-                )
-
-                awaitDrain()
-                // libwebrtc says no by returning false, not by raising.
-                // Ignoring that let an oversized or refused frame vanish
-                // and the transfer stop at whatever percentage it had
-                // reached, with nothing on either screen to say why.
-                if (!channels.data.send(DataChannel.Buffer(ByteBuffer.wrap(frame), true))) {
-                    val why = "the data channel refused a ${frame.size} byte frame"
-                    ctl.send(err(why))
-                    cb.onError(why)
-                    return
+                for (piece in ready) {
+                    val readyAt = System.nanoTime()
+                    awaitDrain()
+                    waitedNanos += System.nanoTime() - readyAt
+                    // libwebrtc says no by returning false, not by raising.
+                    // Ignoring that let an oversized or refused frame vanish
+                    // and the transfer stop at whatever percentage it had
+                    // reached, with nothing on either screen to say why.
+                    // Raised here, handle() tells both.
+                    check(channels.data.send(DataChannel.Buffer(ByteBuffer.wrap(piece.frame), true))) {
+                        "the data channel refused a ${piece.frame.size} byte frame"
+                    }
+                    bytesSent += piece.length
+                    val now = System.currentTimeMillis()
+                    if (now - lastShownAt >= PROGRESS_EVERY_MS || piece.index == wanted.last()) {
+                        lastShownAt = now
+                        cb.onChunkSent(piece.index, manifest.chunkCount, bytesSent, manifest.size)
+                    }
                 }
-
-                bytesSent += info.length
-                cb.onChunkSent(index, manifest.chunkCount, bytesSent, manifest.size)
             }
+        } finally {
+            letGo()
         }
+        // How long this phone stood waiting for room is what tells a slow
+        // connection from a slow phone.
+        ctl.send(
+            JSONObject()
+                .put("type", "SENT")
+                .put("transferId", transferId)
+                .put("waitingMs", waitedNanos / 1_000_000),
+        )
+    }
+
+    private class ReadyPiece(val index: Int, val length: Int, val frame: ByteArray)
+
+    /** One piece as it goes on the wire: packed if that helps, then encrypted. */
+    private fun seal(transferId: Int, index: Int, plaintext: ByteArray): ByteArray {
+        val packed = if (shouldCompress(plaintext)) compress(plaintext) else null
+        // Only worth it if it actually got smaller.
+        val compressed = packed != null && packed.size < plaintext.size
+        return encodeChunkFrame(
+            keys.kD2C,
+            Direction.DEPOT_TO_CLIENT,
+            EncodedChunk(transferId, index, if (compressed) packed!! else plaintext, compressed),
+        )
     }
 
     /**
@@ -750,7 +824,9 @@ class FileSender(
     private suspend fun awaitDrain() {
         if (channels.data.bufferedAmount() < BUFFER_HIGH_WATER) return
         while (channels.data.bufferedAmount() > BUFFER_LOW_WATER) {
-            delay(20)
+            // A closed channel never drains; the send after this says so.
+            if (channels.data.state() != DataChannel.State.OPEN) return
+            delay(5)
         }
     }
 

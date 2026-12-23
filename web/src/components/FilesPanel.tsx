@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { DepotConnection } from '../pairing/clientReconnect'
 import type { DirEntry } from '../transport/transferSession'
-import { formatBytes, formatDay, nowMs } from '../format'
+import { formatBytes, formatDay, formatRate, nowMs } from '../format'
 import { isBig, markReceived, nextToReceive, useAutoReceive, wasReceived } from '../autoReceive'
 import { heldFor, keyFor, type HeldFile } from '../heldFiles'
 import { describePreview, previewBlockedReason } from '../preview'
@@ -9,6 +9,7 @@ import { CACHE_CLEARED_EVENT, clearAllCached, deleteCachedFile, listCachedFiles,
 import { Dialog } from './Dialog'
 import { PreviewOverlay } from './PreviewOverlay'
 import { TransferCard, type TransferState } from './TransferCard'
+import { limitedBy, SpeedWindow, type TransferTiming } from '../transport/speed'
 
 /**
  * One file this browser was asked to send to the Depot (§5.10).
@@ -46,6 +47,49 @@ interface Props {
   log: (line: string) => void
   /** Reported upward so the nav above can show live throughput. */
   onRate: (bytesPerSecond: number | undefined) => void
+}
+
+/** Redrawing for every piece of a large file is work the transfer could be using. */
+const REDRAW_EVERY_MS = 150
+
+/** Feeds a transfer card: when to redraw it, and what speed to show. */
+function progressMeter(set: (update: (prev: TransferState | null) => TransferState | null) => void) {
+  const speed = new SpeedWindow()
+  let phase: TransferState['phase'] = 'preparing'
+  let drawnAt = 0
+  return (next: TransferState['phase'], bytes?: number, total?: number) => {
+    const now = nowMs()
+    if (next === 'moving' && bytes) speed.add(bytes, now)
+    if (next === phase && now - drawnAt < REDRAW_EVERY_MS) return
+    phase = next
+    drawnAt = now
+    set((prev) =>
+      prev && {
+        ...prev,
+        phase: next,
+        bytesReceived: next === 'saving' ? prev.bytesTotal : (bytes ?? prev.bytesReceived),
+        bytesTotal: total || prev.bytesTotal,
+        rate: speed.current(),
+        updatedAt: now,
+      },
+    )
+  }
+}
+
+const LIMITED_BY = {
+  connection: 'the network was the limit',
+  phone: 'the phone was the limit',
+  browser: 'this browser was the limit',
+  unknown: 'not enough to tell what the limit was',
+}
+
+function describeTiming(t: TransferTiming): string {
+  const share = (ms: number) => `${Math.round((ms / Math.max(1, t.totalMs)) * 100)}%`
+  return (
+    `${formatBytes(t.bytes)} in ${(t.totalMs / 1000).toFixed(1)}s, ${formatRate((t.bytes * 1000) / Math.max(1, t.totalMs))} — ` +
+    `${LIMITED_BY[limitedBy(t)]} (browser busy ${share(t.browserBusyMs)}` +
+    `${t.phoneWaitingMs === undefined ? '' : `, phone waiting ${share(t.phoneWaitingMs)}`})`
+  )
 }
 
 /**
@@ -238,21 +282,16 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     async (entry: DirEntry): Promise<HeldFile | null> => {
       setPending(entry.handle)
       const startedAt = nowMs()
-      setTransfer({ name: entry.name, bytesReceived: 0, bytesTotal: entry.size ?? 0, startedAt, updatedAt: startedAt })
+      setTransfer({ name: entry.name, bytesReceived: 0, bytesTotal: entry.size ?? 0, startedAt, updatedAt: startedAt, phase: 'preparing' })
+      const meter = progressMeter(setTransfer)
       try {
         const file = await session.fetch(entry.handle, (e) => {
-          if (e.type === 'chunk-received') {
-            setTransfer((prev) =>
-              prev === null
-                ? prev
-                : {
-                    ...prev,
-                    bytesReceived: e.bytesReceived ?? prev.bytesReceived,
-                    bytesTotal: e.bytesTotal ?? prev.bytesTotal,
-                    updatedAt: nowMs(),
-                  },
-            )
-          }
+          if (e.type === 'preparing') meter('preparing', e.bytesReceived, e.bytesTotal)
+          if (e.type === 'manifest') meter('moving', 0)
+          if (e.type === 'resumed') meter('moving', e.bytesReceived, e.bytesTotal)
+          if (e.type === 'chunk-received') meter('moving', e.bytesReceived, e.bytesTotal)
+          if (e.type === 'saving') meter('saving')
+          if (e.type === 'timing' && e.timing) log(describeTiming(e.timing))
           if (e.type === 'resumed') log(`resuming — ${e.index} of ${e.total} chunk(s) already held`)
           if (e.type === 'chunk-invalid') log(`chunk ${e.index} failed verification, dropped`)
         })
@@ -544,20 +583,18 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
 
   const uploadOne = async (file: File, to: DirEntry): Promise<void> => {
     const startedAt = nowMs()
-    setUploading({ name: file.name, bytesReceived: 0, bytesTotal: file.size, startedAt, updatedAt: startedAt })
+    setUploading({ name: file.name, bytesReceived: 0, bytesTotal: file.size, startedAt, updatedAt: startedAt, phase: 'preparing' })
+    const meter = progressMeter(setUploading)
     try {
       const bytes = new Uint8Array(await file.arrayBuffer())
       const stored = await session.send(
         to.handle,
         { name: file.name, bytes, mime: file.type || undefined },
         (e) => {
-          if (e.type === 'chunk-sent') {
-            setUploading((prev) =>
-              prev === null
-                ? prev
-                : { ...prev, bytesReceived: e.bytesSent ?? prev.bytesReceived, updatedAt: nowMs() },
-            )
-          }
+          if (e.type === 'preparing') meter('preparing', e.bytesSent)
+          if (e.type === 'accepted') meter('moving', 0)
+          if (e.type === 'chunk-sent') meter('moving', e.bytesSent)
+          if (e.type === 'saving') meter('saving')
         },
       )
       lastStoredRef.current = stored
@@ -579,10 +616,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     }
   }
 
-  const rate =
-    transfer && transfer.updatedAt > transfer.startedAt
-      ? (transfer.bytesReceived * 1000) / (transfer.updatedAt - transfer.startedAt)
-      : undefined
+  const rate = transfer?.phase === 'moving' ? transfer.rate : undefined
 
   useEffect(() => {
     onRate(rate)
