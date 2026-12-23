@@ -1915,13 +1915,32 @@ code {
     bottom: 14px;
     width: auto;
   }
+  /* The name comes first: its size goes under it, and the buttons take
+     only the room they need. */
   .fh,
-  .fr {
-    grid-template-columns: 1fr 90px;
+  .fr-open {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
   }
-  .fh > :last-child,
+  .fh > :not(:first-child),
   .fr .dt {
     display: none;
+  }
+  .fr .sz {
+    padding-left: 25px;
+    text-align: left;
+  }
+  .fr-act {
+    width: auto;
+    flex: 0 0 auto;
+  }
+  .main {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .wnav {
+    gap: 8px;
+    padding: 0 14px;
   }
 
   /* On a phone the overlay is the screen, not a panel floating on it. */

@@ -782,6 +782,9 @@ log('side panel:', JSON.stringify(await client.locator('.side button').evaluateA
 await client.screenshot({ path: '/tmp/client-rail.png' })
 await client.setViewportSize({ width: 390, height: 780 })
 await client.screenshot({ path: '/tmp/client-narrow.png' })
+const names = await client.locator('.fr .fn').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().width)))
+if (names.length === 0 || names.some((w) => w < 20)) throw new Error(`file names are squeezed out on a narrow screen: ${names}`)
+log('names still readable on a narrow screen ✓')
 
 await browser.close()
 log('done')
