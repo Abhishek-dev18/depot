@@ -15,6 +15,7 @@ import { ConnectionBadge, NoRouteBadge } from './ConnectionBadge'
 import { FilesPanel } from './FilesPanel'
 import { Log } from './Log'
 import { NoRoutePanel } from './NoRoutePanel'
+import { isNoDirectLink } from '../transport/link'
 import { retryDelayMs, showsFailure } from './retryPolicy'
 import { PairPanel } from './PairPanel'
 import { WaitingPanel } from './WaitingPanel'
@@ -77,6 +78,13 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
   // the old `connecting` before React re-rendered either of them.
   const connectingRef = useRef(false)
 
+  /**
+   * Set while the last attempt found the phone but no path to it. That is
+   * an answer about the two networks rather than a transient miss, so it is
+   * said at once, and stays up while the page goes on trying behind it.
+   */
+  const [noLink, setNoLink] = useState<string | null>(null)
+
   useEffect(() => {
     sessionRef.current = session
   }, [session])
@@ -126,6 +134,7 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
           sessionRef.current = open
           setSession(open)
           setOffline(false)
+          setNoLink(null)
           setAttempts(0)
           setPolls(0)
         },
@@ -140,6 +149,7 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
           // switched off, so turning the phone back on took half a
           // minute to notice instead of the four seconds intended.
           setFailure(null)
+          setNoLink(null)
           setAttempts(0)
           setPolls((n) => n + 1)
           // Signal now says so the moment it registers, so waiting beats
@@ -170,6 +180,7 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
         onError: (message) => {
           push(`error: ${message}`)
           setFailure(message)
+          setNoLink(isNoDirectLink(message) ? message : null)
           // Counted like a refusal, because it is another thing that did
           // not work and the page has to try again after it.
           setAttempts((n) => n + 1)
@@ -259,6 +270,7 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
    */
   const retry = () => {
     setFailure(null)
+    setNoLink(null)
     setOffline(false)
     setAttempts(0)
     const depotId = pairings[0]?.depotId
@@ -267,6 +279,7 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
 
   /** Drop the stored credential and start over with a fresh code. */
   const pairAgain = () => {
+    setNoLink(null)
     setOffline(false)
     setFailure(null)
     setPairings([])
@@ -325,7 +338,7 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
   // A failure below the threshold is retried quietly, under the same
   // "reaching your Depot" the page shows for any attempt in progress —
   // see retryPolicy.ts for why one miss is not worth a warning.
-  const failed = showsFailure(failure !== null, attempts)
+  const failed = noLink !== null || showsFailure(failure !== null, attempts)
   const quietlyRetrying = failure !== null && !failed
 
   return (
@@ -365,8 +378,8 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
           log={push}
           onRate={setRate}
         />
-      ) : failed && failure ? (
-        <NoRoutePanel message={failure} attempts={attempts} onRetry={retry} onSettings={onOpenSettings} />
+      ) : failed && (failure ?? noLink) ? (
+        <NoRoutePanel message={failure ?? noLink ?? ''} attempts={attempts} onRetry={retry} onSettings={onOpenSettings} />
       ) : offline ? (
         <WaitingPanel attempts={polls} onRetryNow={retry} onPairAgain={pairAgain} />
       ) : connecting || quietlyRetrying ? (

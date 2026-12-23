@@ -1,12 +1,15 @@
 import type { SignalClient } from '../signal/client'
 import type { Envelope } from '../signal/envelope'
+import { waitForLink } from './link'
 
 /**
  * protocol.md §5.1: the project operates no TURN server — public STUN only
  * by default. A user who self-hosts the docker-compose.yml TURN server (or
  * has any other TURN server) can point the Client at it; see TurnConfig.
  */
-const STUN_SERVERS: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }]
+const STUN_SERVERS: RTCIceServer[] = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+]
 
 export interface TurnConfig {
   url: string
@@ -119,20 +122,25 @@ export async function negotiateAsOfferer(relay: SignalClient, turn?: TurnConfig)
     }),
   )
 
-  const offer = await pc.createOffer()
-  await pc.setLocalDescription(offer)
-  relay.relay('RTC_OFFER', requireSdp(offer))
+  try {
+    const offer = await pc.createOffer()
+    await pc.setLocalDescription(offer)
+    relay.relay('RTC_OFFER', requireSdp(offer))
 
-  const answerEnvelope = await relay.waitFor(matches('RTC_ANSWER'), 20_000)
-  const answer = answerEnvelope.payload as SdpPayload
-  await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type })
-  ice.markRemoteDescriptionSet()
+    const answerEnvelope = await relay.waitFor(matches('RTC_ANSWER'), 20_000)
+    const answer = answerEnvelope.payload as SdpPayload
+    await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type })
+    ice.markRemoteDescriptionSet()
 
-  await Promise.all([waitForChannelOpen(ctl), waitForChannelOpen(data)])
-  for (const unsub of unsubscribers) unsub()
-
-  const connectionType = await resolveConnectionType(pc)
-  return { pc, ctl, data, connectionType, close: () => pc.close() }
+    await waitForLink(pc, [ctl, data])
+    const connectionType = await resolveConnectionType(pc)
+    return { pc, ctl, data, connectionType, close: () => pc.close() }
+  } catch (e) {
+    pc.close()
+    throw e
+  } finally {
+    for (const unsub of unsubscribers) unsub()
+  }
 }
 
 /** Depot side: waits for the offer, answers, and picks up the Client-opened DataChannels. */
