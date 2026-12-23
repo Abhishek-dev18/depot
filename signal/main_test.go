@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,11 @@ import (
 
 func testServer(t *testing.T, hub *Hub) (*httptest.Server, string) {
 	t.Helper()
+	// The Cloudflare relay (cloudflare/) has to behave as this one does,
+	// so the same tests can be pointed at a copy of it.
+	if url := os.Getenv("DEPOT_RELAY_URL"); url != "" {
+		return httptest.NewServer(http.NotFoundHandler()), url
+	}
 	mux := http.NewServeMux()
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 	// Discard rather than t.Log: connection goroutines outlive the test
@@ -31,6 +37,15 @@ func testServer(t *testing.T, hub *Hub) (*httptest.Server, string) {
 	srv := httptest.NewServer(mux)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
 	return srv, wsURL
+}
+
+// inProcess marks a test that reaches into the hub, which only works on
+// the server in this package.
+func inProcess(t *testing.T) {
+	t.Helper()
+	if os.Getenv("DEPOT_RELAY_URL") != "" {
+		t.Skip("inspects the Go hub directly; cloudflare/test covers this there")
+	}
 }
 
 func dial(t *testing.T, url string) *websocket.Conn {
@@ -146,6 +161,7 @@ func TestPairingSessionNotFound(t *testing.T) {
 }
 
 func TestPairingSessionExpiry(t *testing.T) {
+	inProcess(t)
 	hub := newHubForTest()
 	hub.sessionTTL = 100 * time.Millisecond
 	srv, url := testServer(t, hub)
@@ -184,6 +200,7 @@ func TestPairingPeerLeftOnDisconnect(t *testing.T) {
 }
 
 func TestRateLimitPairingSessions(t *testing.T) {
+	inProcess(t)
 	hub := newHubForTest()
 	hub.limiter = NewRateLimiter(2, time.Minute)
 	srv, url := testServer(t, hub)
@@ -452,6 +469,7 @@ func TestListenAddr(t *testing.T) {
 // on, and shorter intervals are waste. The suggestion this replaced was
 // to reload the whole page once a second.
 func TestWatchIsToldWhenTheDepotRegisters(t *testing.T) {
+	inProcess(t)
 	hub := newHubForTest()
 	srv, url := testServer(t, hub)
 	defer srv.Close()
@@ -500,6 +518,7 @@ func TestWatchAnswersAtOnceWhenAlreadyOnline(t *testing.T) {
 // A watcher that goes away is forgotten, or the notice is written to a
 // socket that is not there and the map grows for ever.
 func TestWatchersAreForgottenWhenTheySwitchOff(t *testing.T) {
+	inProcess(t)
 	hub := newHubForTest()
 	srv, url := testServer(t, hub)
 	defer srv.Close()

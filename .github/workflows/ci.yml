@@ -45,6 +45,38 @@ jobs:
       - run: npm test -- --run
       - run: npm run build
 
+  cloudflare:
+    name: cloudflare (Worker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: signal/go.mod
+          cache-dependency-path: signal/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cloudflare/package-lock.json
+      - run: npm ci
+        working-directory: cloudflare
+      - run: npm run typecheck
+        working-directory: cloudflare
+      - run: npm test
+        working-directory: cloudflare
+      - run: npm run build
+        working-directory: cloudflare
+      # Two relays, one behaviour: the Go suite against the Worker.
+      - name: The Go relay's tests, against this one
+        run: |
+          (cd cloudflare && npx wrangler dev --port 8080 --var PAIRINGS_PER_MINUTE:1000) &
+          for _ in $(seq 1 60); do
+            curl -sf -o /dev/null http://localhost:8080/healthz && break
+            sleep 1
+          done
+          cd signal && DEPOT_RELAY_URL=ws://localhost:8080/ws go test ./... -count=1
+
   android:
     name: android (Kotlin)
     runs-on: ubuntu-latest
@@ -64,6 +96,9 @@ jobs:
       # suite runs separately, on an emulator — see `vectors`.
       - run: ./gradlew --no-daemon assembleDebug
       - run: ./gradlew --no-daemon testDebugUnitTest
+      # The release build differs in ways that matter here (no cleartext,
+      # a bundle for Play), and used to be first built on release day.
+      - run: ./gradlew --no-daemon bundleRelease
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -221,8 +256,11 @@ jobs:
             exit 1
           fi
 
+      # Only the evidence. The tests passed or failed above, and failing to
+      # store a copy of the report has turned main red on its own before.
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: instrumented-test-results
           path: |

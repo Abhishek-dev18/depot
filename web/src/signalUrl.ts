@@ -5,10 +5,18 @@
  * failed to connect to nothing in particular.
  */
 
-/** Derived from the page's own host, so opening this app at a LAN address produces a QR that works. */
-export function defaultSignalUrl(): string {
+/**
+ * Derived from the page's own address, so opening this app at a LAN
+ * address produces a QR that works.
+ *
+ * A page served over HTTPS is the deployed one, where the relay sits
+ * behind the same address (cloudflare/). A browser would refuse ws://
+ * from there in any case.
+ */
+export function defaultSignalUrl(location: Pick<Location, 'protocol' | 'host' | 'hostname'> = window.location): string {
   try {
-    return `ws://${window.location.hostname}:8080/ws`
+    if (location.protocol === 'https:') return `wss://${location.host}/ws`
+    return `ws://${location.hostname}:8080/ws`
   } catch {
     return 'ws://localhost:8080/ws'
   }

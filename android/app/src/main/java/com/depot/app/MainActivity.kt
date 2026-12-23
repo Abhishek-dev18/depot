@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
+import com.depot.app.service.DepotService
 import com.depot.app.service.ReceivedFile
 import com.depot.app.ui.DepotApp
 import com.depot.app.ui.DepotViewModel
@@ -45,17 +46,28 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Another app shared a file with Depot.
+     * Another app shared one or more files with Depot.
      *
-     * ACTION_SEND grants this activity read access to that one URI, which
-     * is the same shape of permission the file picker hands back: the user
-     * chose exactly this file and nothing else. It becomes the single
-     * offered file, alongside — not instead of — any granted folders.
+     * The intent grants this activity read access to those URIs, which is
+     * the same shape of permission the file picker hands back: the user
+     * chose exactly these files and nothing else. They join what is already
+     * on offer, alongside any granted folders.
      */
     private fun offerSharedFile(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-        uri?.let { viewModel.onFilesSelected(listOf(it)) }
+        val uris = when (intent?.action) {
+            Intent.ACTION_SEND ->
+                listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+            Intent.ACTION_SEND_MULTIPLE ->
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+            else -> return
+        }
+        if (uris.isNotEmpty()) viewModel.onFilesSelected(uris)
+    }
+
+    /** Opening the app is always enough to bring a killed terminal back. */
+    override fun onStart() {
+        super.onStart()
+        DepotService.resume(this)
     }
 
     /**

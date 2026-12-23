@@ -83,7 +83,7 @@ fun SettingsScreen(
             DepotTextField(
                 value = state.signalUrl,
                 onValueChange = onSignalUrlChange,
-                placeholder = "ws://192.168.1.11:8080/ws",
+                placeholder = "wss://depot.example.workers.dev/ws",
                 // Changing the address out from under a live registration
                 // would leave the UI describing a server it is not on.
                 enabled = !listening,
@@ -101,6 +101,8 @@ fun SettingsScreen(
                 color = DepotColors.Ink3,
                 modifier = Modifier.padding(top = 9.dp),
             )
+
+            StayingOnline()
 
             SectionLabel("CONNECTION")
             Text(

@@ -11,7 +11,17 @@
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <!-- Staying reachable while the app is not in the foreground. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!--
+      connectedDevice, not dataSync: this holds a connection open for other
+      devices to use, for as long as the user leaves it on. dataSync is for
+      a transfer that finishes, so Android allows it six hours in a day and
+      then kills the app. CHANGE_NETWORK_STATE is what that type asks an app
+      reaching devices over a network to declare; nothing here changes one.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- Coming back after a restart, if it was on before one. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Android requires a visible notification for that privilege. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -67,12 +77,28 @@
 
                 <data android:mimeType="*/*" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
 
         <service
             android:name=".service.DepotService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="connectedDevice" />
+
+        <receiver
+            android:name=".service.RestartReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

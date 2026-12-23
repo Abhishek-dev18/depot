@@ -848,6 +848,12 @@ What Signal never sees:
 
 Rate limits: 10 pairing sessions per IP per minute; 2 peers maximum per session ID.
 
+There are two implementations, `signal/` (Go) and `cloudflare/` (a Worker), and
+one test suite that both have to pass. The Worker writes two things to storage
+because it is evicted from memory between messages: the times of recent pairing
+attempts, for a minute, and the clientIds revoked by a Depot, for as long as
+that Depot stays registered.
+
 ### 7.1 Wire messages
 
 The rest of this document specifies message *contents* (PAIR_RESPONSE,
