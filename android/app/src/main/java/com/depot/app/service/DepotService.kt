@@ -75,7 +75,7 @@ class DepotService : Service() {
             manager.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
-                    "Depot listening",
+                    "Staying online",
                     // LOW: persistent and informational, not something to
                     // interrupt the user over.
                     NotificationManager.IMPORTANCE_LOW,
@@ -97,12 +97,12 @@ class DepotService : Service() {
         )
 
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Depot is listening")
-            .setContentText("Paired devices can reach this phone")
+            .setContentTitle("Depot is online")
+            .setContentText("Your linked browsers can reach this phone")
             .setSmallIcon(R.drawable.ic_notification)
             .setContentIntent(open)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .addAction(Notification.Action.Builder(null, "Go offline", stop).build())
             .build()
     }
 

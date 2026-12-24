@@ -47,7 +47,7 @@ private val OUR_CAPS = JSONObject()
     .put("type", "CAPS")
     .put("protocolVersion", 1)
     .put("compression", org.json.JSONArray(listOf("deflate", "none")))
-    .put("features", org.json.JSONArray(listOf("cdc", "browse", "upload", "pause")))
+    .put("features", org.json.JSONArray(listOf("cdc", "browse", "upload", "pause", "cancel")))
 
 /**
  * SCTP will buffer without bound if fed faster than the link drains, and a
@@ -169,6 +169,10 @@ interface TransferCallbacks {
     fun onChunkSent(index: Int, total: Int, bytesSent: Long, bytesTotal: Long)
     fun onError(message: String)
 
+    /** A file is going out, and has stopped going out, whichever way that ended. */
+    fun onServing(name: String, size: Long) = Unit
+    fun onServed() = Unit
+
     /** §5.10 — a Client is sending something up. */
     fun onUploadStarted(name: String, chunkCount: Int) = Unit
 
@@ -178,6 +182,10 @@ interface TransferCallbacks {
      * the place it landed, so the phone can say where to look.
      */
     fun onUploadStored(name: String, size: Long, folder: String, where: String?) = Unit
+    fun onUploadProgress(name: String, received: Long, total: Long) = Unit
+
+    /** It will not arrive: it failed, was called off, or the Client went. */
+    fun onUploadFailed(name: String, why: String) = Unit
 }
 
 /** A file this Depot is willing to serve. */
@@ -203,11 +211,13 @@ class OfferedFile(
      * eventually stop new ones from being kept at all.
      */
     val release: () -> Unit = {},
+    /** How OfferStore finds it again next time, or null if it cannot be. */
+    val source: String? = null,
     val openStream: () -> java.io.InputStream,
 ) {
     /** Held in memory. For tests, and for nothing large. */
     constructor(name: String, bytes: ByteArray, mime: String? = null) :
-        this(name, bytes.size.toLong(), mime, {}, { java.io.ByteArrayInputStream(bytes) })
+        this(name, bytes.size.toLong(), mime, {}, null, { java.io.ByteArrayInputStream(bytes) })
 }
 
 /**
@@ -245,6 +255,9 @@ class FileSender(
     /** Transfers the Client has asked to hold (§5.8), by id. */
     private val paused = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
 
+    /** And those it has given up on. */
+    private val cancelled = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
     /**
      * §5.10 — uploads in flight, by the id this Depot issued.
      *
@@ -266,6 +279,11 @@ class FileSender(
         val letGo: () -> Unit,
     ) {
         val out = java.io.RandomAccessFile(part, "rw").apply { setLength(size) }
+        /** For the phone's own screen. */
+        val received = AtomicLong(0)
+
+        @Volatile
+        var shownAt = 0L
         val outstanding = java.util.Collections.synchronizedSet(chunks.map { it.index }.toMutableSet())
 
         /** Closes and removes the part file. Safe to call more than once. */
@@ -322,7 +340,11 @@ class FileSender(
                 val msg = ctl.receive(raw) ?: return
                 // Here and not in a coroutine of its own like the rest: a
                 // pause and the resume after it must land in that order.
-                if (msg.optString("type") == "PAUSE") onPause(msg) else onCtl(msg)
+                when (msg.optString("type")) {
+                    "PAUSE" -> onPause(msg)
+                    "CANCEL" -> onCancel(msg)
+                    else -> onCtl(msg)
+                }
             }
         })
         // §5.10 — uploaded chunks arrive on the same channel served ones
@@ -595,6 +617,14 @@ class FileSender(
         }
     }
 
+    /** §5.8 — the Client no longer wants a transfer. */
+    private fun onCancel(msg: JSONObject) {
+        val id = msg.optInt("transferId", -1)
+        if (transfers.containsKey(id)) cancelled.add(id)
+        // Said by the Client, so there is nothing to tell it back.
+        if (msg.has("uploadId")) abandonUpload(msg.optInt("uploadId", -1), "cancelled", tell = false)
+    }
+
     /** Restarts the window; an upload that stops arriving is abandoned. */
     private fun touchUpload(uploadId: Int) {
         val upload = uploads[uploadId] ?: return
@@ -613,13 +643,16 @@ class FileSender(
      * so there is one place that remembers the reservation has to be
      * released — which is the thing that was missing.
      */
-    private fun abandonUpload(uploadId: Int, why: String) {
+    private fun abandonUpload(uploadId: Int, why: String, tell: Boolean = true) {
         val upload = uploads.remove(uploadId) ?: return
         upload.stall?.cancel()
         upload.discard()
         runCatching { upload.target.abandon(upload.reserved) }
-        runCatching { ctl.send(err(why)) }
-        cb.onError(why)
+        if (tell) {
+            runCatching { ctl.send(err(why)) }
+            cb.onError(why)
+        }
+        cb.onUploadFailed(upload.reserved, why)
     }
 
     /** Verified whole before it is published — never a plausible partial. */
@@ -631,6 +664,7 @@ class FileSender(
         fun fail(why: String) {
             upload.discard()
             runCatching { upload.target.abandon(upload.reserved) }
+            cb.onUploadFailed(upload.reserved, why)
             ctl.send(err(why))
         }
 
@@ -700,6 +734,12 @@ class FileSender(
             return
         }
         upload.outstanding.remove(decoded.chunkIndex)
+        val received = upload.received.addAndGet(info.length.toLong())
+        val now = System.currentTimeMillis()
+        if (now - upload.shownAt >= PROGRESS_EVERY_MS) {
+            upload.shownAt = now
+            cb.onUploadProgress(upload.reserved, received, upload.size)
+        }
         // Something arrived, so the Client is still there.
         touchUpload(decoded.transferId)
         if (upload.outstanding.isEmpty()) finishUpload(decoded.transferId)
@@ -743,6 +783,7 @@ class FileSender(
         var waitedNanos = 0L
         var lastShownAt = 0L
         var letGo = hold()
+        cb.onServing(file.name, manifest.size)
         try {
             coroutineScope {
                 // Getting pieces ready is a job of its own, so that the
@@ -770,10 +811,19 @@ class FileSender(
                         // Client that leaves meanwhile closes the channel,
                         // and the send below then says so.
                         letGo()
-                        while (transferId in paused && channels.data.state() == DataChannel.State.OPEN) {
+                        while (
+                            transferId in paused && transferId !in cancelled &&
+                            channels.data.state() == DataChannel.State.OPEN
+                        ) {
                             delay(100)
                         }
                         letGo = hold()
+                    }
+                    if (transferId in cancelled) {
+                        // Stops the reading ahead too, which would
+                        // otherwise wait for ever to hand over its next.
+                        ready.cancel()
+                        break
                     }
                     val readyAt = System.nanoTime()
                     awaitDrain()
@@ -797,7 +847,9 @@ class FileSender(
         } finally {
             paused.remove(transferId)
             letGo()
+            cb.onServed()
         }
+        if (cancelled.remove(transferId)) return
         // How long this phone stood waiting for room is what tells a slow
         // connection from a slow phone.
         ctl.send(
@@ -887,6 +939,7 @@ class FileSender(
             entry.stall?.cancel()
             entry.discard()
             runCatching { entry.target.abandon(entry.reserved) }
+            cb.onUploadFailed(entry.reserved, "the connection closed")
         }
         uploads.clear()
         runCatching { channels.data.unregisterObserver() }

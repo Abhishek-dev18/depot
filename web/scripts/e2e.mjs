@@ -70,6 +70,7 @@ writeFileSync('/tmp/two.txt', 'second of several\n'.repeat(80))
 writeFileSync('/tmp/upload.txt', 'sent from the browser to the phone\n'.repeat(120))
 writeFileSync('/tmp/fetchonly.txt', 'fetched without opening\n'.repeat(50))
 // Over MAX_PREVIEW_SIZE, so the preview must refuse before it starts.
+writeFileSync('/tmp/fails.txt', 'not at first\n'.repeat(50))
 writeFileSync('/tmp/send-again.txt', 'second time lucky\n'.repeat(60))
 writeFileSync('/tmp/notes.zip', zipOf({ 'docs/hello.txt': 'hello from inside', 'more.txt': 'x'.repeat(5000) }))
 writeFileSync('/tmp/huge.txt', 'x'.repeat(52_000_000))
@@ -310,7 +311,7 @@ log(`(before the reload this page had done ${fetchesBeforeReload})`)
 await client.keyboard.press('Escape')
 
 // --- what the browser admits to holding ------------------------------
-await client.getByRole('button', { name: 'Settings' }).click()
+await client.getByRole('button', { name: 'Settings', exact: true }).click()
 await client.waitForFunction(
   () => {
     const el = document.querySelector('.cache-usage')
@@ -333,7 +334,7 @@ await client.waitForSelector('.ftable', { timeout: 10000 })
 // With auto-receive off, which is when a small file still has to be
 // asked for.
 const autoReceive = async (on) => {
-  await client.getByRole('button', { name: 'Settings' }).click()
+  await client.getByRole('button', { name: 'Settings', exact: true }).click()
   await client.getByRole('radiogroup', { name: 'Auto-receive' }).getByRole('radio', { name: on ? 'ON' : 'OFF' }).click()
   await client.getByRole('button', { name: 'Close' }).click()
 }
@@ -412,6 +413,27 @@ log('each file is listed once:', JSON.stringify(twice), new Set(twice).size === 
 log('no progress bar for small files:', (await client.evaluate(() => window.__bars)) === 0 ? '✓' : '✗ SHOWN')
 
 // --- too big: waits to be asked, says why, and saves in one click -----
+// A fetch that cannot work says so on the page, not only in the log.
+await client.evaluate(() => {
+  const put = IDBObjectStore.prototype.put
+  window.__put = put
+  IDBObjectStore.prototype.put = function (value, key) {
+    if (String(key).startsWith('chunk:')) throw new Error('pretend the disk is full')
+    return put.call(this, value, key)
+  }
+})
+await offerOnly('/tmp/fails.txt')
+await client.waitForSelector('.notice', { timeout: 60000 })
+const said = await client.locator('.notice span').innerText()
+log('every try failed, and the page says:', JSON.stringify(said),
+  /fails\.txt could not be fetched/.test(said) && (await client.locator('.fr-fetch').first().innerText()) === 'TRY AGAIN' ? '✓' : '✗')
+await client.screenshot({ path: '/tmp/client-notice.png' })
+await client.evaluate(() => { IDBObjectStore.prototype.put = window.__put })
+await client.locator('.notice button').click()
+await client.locator('.fr-fetch').first().click()
+await client.waitForSelector('.fr:has-text("fails.txt") .held', { timeout: 20000 })
+log('and TRY AGAIN fetches it ✓')
+
 const beforeHuge = await fetches()
 await offerOnly('/tmp/huge.txt')
 await client.waitForFunction(
@@ -452,8 +474,24 @@ await client.evaluate(() => {
   })
   ob.observe(document.body, { childList: true, subtree: true })
 })
-const saved = client.waitForEvent('download', { timeout: 90000 })
+const pauseAtOnce = () => client.evaluate(() => {
+  const ob = new MutationObserver(() => {
+    const b = document.querySelector('.xpause')
+    if (!b || !/left/.test(document.querySelector('.xfer .xm').innerText)) return
+    ob.disconnect()
+    b.click()
+  })
+  ob.observe(document.body, { childList: true, subtree: true })
+})
 await client.locator('.dlg-go').click()
+await client.waitForFunction(() => document.querySelector('.xpause')?.textContent === 'RESUME', null, { timeout: 30000 })
+await client.locator('.xcancel').click()
+await client.waitForSelector('.xfer', { state: 'detached', timeout: 5000 })
+log('CANCEL ends it, with no complaint:',
+  (await client.locator('.notice').count()) === 0 && (await client.locator('.fr:has-text("huge.txt") .fr-fetch').innerText()) === 'DOWNLOAD' ? '✓' : '✗')
+await pauseAtOnce()
+const saved = client.waitForEvent('download', { timeout: 90000 })
+await client.locator('.fr:has-text("huge.txt") .fr-fetch').click()
 await client.waitForFunction(() => document.querySelector('.xpause')?.textContent === 'RESUME', null, { timeout: 30000 })
 await client.waitForTimeout(1500) // what was already on its way lands
 const card = () => client.locator('.xfer').innerText().then((t) => t.replace(/\s+/g, ' '))
@@ -475,7 +513,7 @@ const bigActs = await client.locator('.fr:has(.held)').filter({ hasText: 'huge.t
 log('its actions once here:', JSON.stringify(bigActs), bigActs.join() === 'DOWNLOAD' ? '✓ no preview offered' : '✗')
 
 const popup = await client.evaluate(() => window.__popup)
-const stages = [/^Preparing file… /, / left .* eta PAUSE$/, /^Checking and saving…$/]
+const stages = [/^Preparing file… /, / left .* eta PAUSE CANCEL$/, /^Checking and saving…$/]
 const at = stages.map((s) => popup.findIndex((t) => s.test(t)))
 log('the popup said:', JSON.stringify(at.map((i) => popup[i])),
   at.every((i, n) => i >= 0 && (n === 0 || i > at[n - 1])) ? '✓ preparing, moving, saving' : '✗ ' + JSON.stringify(popup.slice(0, 20)))
@@ -558,7 +596,7 @@ const sendPanel = await client.evaluate(() => {
   const box = document.querySelector('.sendbox')
   return {
     present: !!box,
-    says: box?.innerText.replace(/\s+/g, ' ').slice(0, 80) ?? '',
+    says: box?.innerText.replace(/\s+/g, ' ').slice(0, 160) ?? '',
   }
 })
 log('send section:', JSON.stringify(sendPanel),
@@ -566,7 +604,24 @@ log('send section:', JSON.stringify(sendPanel),
     ? '✓ offered, and names where things land'
     : '✗ NO WAY TO SEND WITHOUT BROWSING')
 
-await client.locator('.sendbox .upbtn input').setInputFiles(['/tmp/send-a.txt', '/tmp/send-b.txt'])
+// Dropped on the page rather than picked, one by one onto the same queue.
+const dropFiles = async (files) => {
+  const data = await client.evaluateHandle((list) => {
+    const dt = new DataTransfer()
+    for (const [name, body] of list) dt.items.add(new File([body], name, { type: 'text/plain' }))
+    return dt
+  }, files)
+  await client.dispatchEvent('body', 'dragenter', { dataTransfer: data })
+  await client.waitForSelector('.dropzone', { timeout: 5000 })
+  await client.screenshot({ path: '/tmp/client-drop.png' })
+  await client.dispatchEvent('body', 'drop', { dataTransfer: data })
+}
+await client.locator('.tab', { hasText: 'Receive' }).click()
+await dropFiles([
+  ['send-a.txt', 'first of two sent up\n'.repeat(40)],
+  ['send-b.txt', 'second of two sent up\n'.repeat(55)],
+])
+log('files dropped on the Receive page open Send ✓', (await client.locator('.dropzone').count()) === 0 ? '' : '✗ STILL COVERED')
 // Both, one after the other: they share one channel, so they queue.
 await client.waitForFunction(
   () => {
@@ -858,6 +913,43 @@ await client.screenshot({ path: '/tmp/client-narrow.png' })
 const names = await client.locator('.fr .fn').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().width)))
 if (names.length === 0 || names.some((w) => w < 20)) throw new Error(`file names are squeezed out on a narrow screen: ${names}`)
 log('names still readable on a narrow screen ✓')
+
+// --- leaving on purpose, and coming back ------------------------------
+await client.setViewportSize({ width: 1440, height: 900 })
+await client.getByRole('button', { name: 'Disconnect' }).click()
+await client.getByRole('button', { name: 'Reconnect' }).waitFor({ timeout: 5000 })
+await client.screenshot({ path: '/tmp/client-left.png' })
+await client.waitForTimeout(6000)
+if ((await client.locator('.ftable').count()) !== 0) throw new Error('it reconnected by itself after Disconnect')
+await client.getByRole('button', { name: 'Reconnect' }).click()
+await client.waitForSelector('.ftable', { timeout: 30000 })
+log('Disconnect stays disconnected, and Reconnect is one click ✓')
+
+// --- the phone app reinstalled: a new identity, paired again ----------
+// Pairing succeeded, and the page went on waiting for the old one.
+await depot.getByRole('button', { name: /Stop listening/i }).click()
+await depot.evaluate(() => new Promise((resolve) => {
+  const open = indexedDB.open('depot')
+  open.onsuccess = () => {
+    const tx = open.result.transaction('kv', 'readwrite')
+    tx.objectStore('kv').delete('identity:depot')
+    tx.oncomplete = () => { open.result.close(); resolve() }
+  }
+}))
+await depot.reload()
+await client.waitForSelector('.waitwrap', { timeout: 30000 })
+await client.screenshot({ path: '/tmp/client-waiting.png' })
+await client.getByRole('button', { name: /Pair a different phone/ }).click()
+await client.getByRole('button', { name: 'Keep the phone I have' }).waitFor({ timeout: 5000 })
+await client.getByRole('button', { name: 'Show pairing code' }).click()
+await client.waitForSelector('.qr-json pre', { state: 'attached', timeout: 15000 })
+await depot.locator('textarea').first().fill(await client.locator('.qr-json pre').textContent())
+await depot.getByRole('button', { name: 'Join pairing' }).click()
+await depot.getByRole('button', { name: /approve/i }).click({ timeout: 20000 })
+await depot.waitForTimeout(1000)
+await depot.getByRole('button', { name: /Start listening/i }).click()
+await client.waitForSelector('.ftable', { timeout: 30000 })
+log('paired with a second phone, and connected to that one ✓')
 
 await browser.close()
 log('done')

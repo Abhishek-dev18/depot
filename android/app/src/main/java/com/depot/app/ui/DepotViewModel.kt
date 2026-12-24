@@ -4,7 +4,6 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
-import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.depot.app.pairing.DepotPairingCallbacks
@@ -21,6 +20,7 @@ import com.depot.app.storage.DeviceRecord
 import com.depot.app.storage.DeviceStore
 import com.depot.app.storage.Grant
 import com.depot.app.storage.GrantStore
+import com.depot.app.storage.OfferStore
 import com.depot.app.storage.Settings
 import com.depot.app.storage.TurnSettings
 import com.depot.app.transport.ConnectionType
@@ -79,6 +79,9 @@ data class DepotUiState(
     val offeredFiles: List<OfferedSummary> = emptyList(),
     val receivedFiles: List<ReceivedFile> = emptyList(),
     val receiving: String? = null,
+    val receivingFraction: Float = 0f,
+    val sending: String? = null,
+    val sendingSince: Long = 0,
     /** What this phone is connected by, and whether bytes cost money. */
     val network: NetworkState = NetworkState.Unknown,
     val networkPreference: NetworkPreference = NetworkPreference.AUTO,
@@ -119,6 +122,10 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
         // What earlier runs received is still on disk; without this the
         // list would look empty until something new arrived.
         DepotSession.loadInbox(getApplication())
+        viewModelScope.launch(Dispatchers.IO) {
+            DepotSession.restoreOffers(getApplication())
+            checkWritableGrants()
+        }
         refreshNetwork()
     }
 
@@ -191,6 +198,9 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
                         offeredFiles = session.offeredFiles,
                         receivedFiles = session.receivedFiles,
                         receiving = session.receiving,
+                        receivingFraction = session.receivingFraction,
+                        sending = session.sending,
+                        sendingSince = session.sendingSince,
                         log = linkLog + session.log,
                         error = it.error ?: session.error,
                     )
@@ -236,10 +246,14 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
     fun onFolderGranted(uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                getApplication<Application>().contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
+                // Writing too, though nothing is written unless the user
+                // turns that on: this is the only moment Android lets it be
+                // kept. Without it, a folder set to accept files stopped
+                // accepting them at the next restart.
+                if (!keepPermission(uri, READ_AND_WRITE)) {
+                    getApplication<Application>().contentResolver
+                        .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
                 GrantStore.add(
                     getApplication(),
                     Grant(
@@ -256,6 +270,29 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    private fun keepPermission(uri: Uri, flags: Int): Boolean = runCatching {
+        getApplication<Application>().contentResolver.takePersistableUriPermission(uri, flags)
+    }.isSuccess
+
+    /**
+     * Folders set to accept files before writing permission was kept. It
+     * can still be kept if the phone has not restarted since; if it has,
+     * the switch goes off, rather than staying on and refusing every file.
+     */
+    private fun checkWritableGrants() {
+        val stale = GrantStore.list(getApplication())
+            .filter { it.writable && !canWrite(GrantView(it)) }
+            .filterNot { keepPermission(Uri.parse(it.treeUri), READ_AND_WRITE) }
+        if (stale.isEmpty()) return
+        for (grant in stale) GrantStore.setWritable(getApplication(), grant.treeUri, false)
+        DepotSession.notifySharedChanged()
+        refreshGrants()
+    }
+
+    private fun canWrite(view: GrantView): Boolean =
+        getApplication<Application>().contentResolver.persistedUriPermissions
+            .any { it.isWritePermission && it.uri.toString() == view.grant.treeUri }
 
     /** The trailing path segment of a tree URI is the folder's own name. */
     private fun folderLabel(uri: Uri): String {
@@ -280,6 +317,16 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun onToggleGrantWritable(view: GrantView, writable: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
+            // One shared before writing was kept has to be picked again.
+            if (writable && !canWrite(view) && !keepPermission(Uri.parse(view.grant.treeUri), READ_AND_WRITE)) {
+                _state.update {
+                    it.copy(
+                        error = "Android has not given Depot lasting permission to save into " +
+                            "${view.grant.label}. Tap Share a folder, choose it again, then turn this on.",
+                    )
+                }
+                return@launch
+            }
             GrantStore.setWritable(getApplication(), view.grant.treeUri, writable)
             DepotSession.notifySharedChanged()
             refreshGrants()
@@ -295,7 +342,7 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 getApplication<Application>().contentResolver.releasePersistableUriPermission(
                     Uri.parse(view.grant.treeUri),
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    if (canWrite(view)) READ_AND_WRITE else Intent.FLAG_GRANT_READ_URI_PERMISSION,
                 )
             }
             DepotSession.notifySharedChanged()
@@ -327,7 +374,9 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Stops offering one file, leaving the others alone. */
     fun onRemoveOfferedFile(file: OfferedSummary) {
-        DepotSession.removeOfferedFile(file.name, file.size)
+        viewModelScope.launch(Dispatchers.IO) {
+            DepotSession.removeOfferedFile(getApplication(), file.name, file.size)
+        }
     }
 
     /**
@@ -344,86 +393,14 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
             val failures = ArrayList<String>()
             for (uri in uris) {
                 try {
-                    loaded += offer(uri)
+                    loaded += OfferStore.take(getApplication(), uri)
                 } catch (e: Exception) {
                     failures += e.message ?: e.toString()
                 }
             }
-            if (loaded.isNotEmpty()) DepotSession.addOfferedFiles(loaded)
+            if (loaded.isNotEmpty()) DepotSession.addOfferedFiles(getApplication(), loaded)
             for (message in failures) DepotSession.reportError(message)
         }
-    }
-
-    /**
-     * Makes one picked file servable without reading it into memory.
-     *
-     * The old version read the whole file in, which is what capped a
-     * single file at a quarter of the process's memory and turned
-     * anything bigger away with "share the folder it is in instead". The
-     * reason given for holding it was that the picker's permission lapses
-     * — true of an intent's temporary grant, not of the Storage Access
-     * Framework's, which can be kept. So the grant is kept, and the file
-     * is read from where it lives each time it is asked for, the same
-     * way a file inside a shared folder is.
-     *
-     * A file that arrives some other way — shared into Depot from another
-     * app — carries a grant that cannot be kept. That one is copied into
-     * the app's own storage, streamed to disk rather than to memory, so
-     * its size is limited by free space and not by the heap.
-     */
-    private fun offer(uri: Uri): OfferedFile {
-        val app = getApplication<Application>()
-        val resolver = app.contentResolver
-        val name = resolver.query(uri, null, null, null, null)?.use { cursor ->
-            val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
-        } ?: "file"
-        val size = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-            val index = c.getColumnIndex(OpenableColumns.SIZE)
-            if (index >= 0 && c.moveToFirst() && !c.isNull(index)) c.getLong(index) else -1L
-        } ?: -1L
-        // The provider's own type, passed on so the browser can preview a
-        // file whose display name carries no extension — which is what
-        // Photos and Drive hand back.
-        val mime = resolver.getType(uri)
-
-        val kept = runCatching {
-            resolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }.isSuccess
-
-        // Streamed from where it lives: needs a grant that lasts, and a
-        // size the listing can show before anything is read.
-        if (kept && size >= 0) {
-            return OfferedFile(
-                name,
-                size,
-                mime,
-                release = {
-                    runCatching {
-                        resolver.releasePersistableUriPermission(
-                            uri,
-                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                        )
-                    }
-                },
-            ) {
-                resolver.openInputStream(uri) ?: throw IllegalStateException("$name is no longer readable")
-            }
-        }
-
-        // Otherwise a copy, to disk. Named by a random id so two offers
-        // with the same display name cannot overwrite each other.
-        val dir = java.io.File(app.cacheDir, "offered").apply { mkdirs() }
-        val copy = java.io.File(dir, java.util.UUID.randomUUID().toString())
-        try {
-            resolver.openInputStream(uri)?.use { input ->
-                copy.outputStream().use { output -> input.copyTo(output) }
-            } ?: throw IllegalStateException("could not open $name")
-        } catch (e: Exception) {
-            copy.delete()
-            throw e
-        }
-        return OfferedFile(name, copy.length(), mime, release = { copy.delete() }) { copy.inputStream() }
     }
 
     /**
@@ -438,7 +415,7 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val url = _state.value.signalUrl.ifBlank { null } ?: run {
-            _state.update { it.copy(error = "set the Signal server address first") }
+            _state.update { it.copy(error = "Link a browser first. Scanning its code tells Depot where to connect.") }
             return
         }
         DepotService.start(app, url)
@@ -568,5 +545,9 @@ class DepotViewModel(app: Application) : AndroidViewModel(app) {
                 },
             )
         }
+    }
+
+    private companion object {
+        const val READ_AND_WRITE = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     }
 }

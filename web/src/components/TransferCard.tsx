@@ -28,6 +28,8 @@ export function TransferCard({
   direction = 'down',
   canPause = false,
   onPause,
+  canCancel = false,
+  onCancel,
 }: {
   transfer: TransferState
   /** Up is §5.10; the readout is the same, the words are not. */
@@ -35,6 +37,8 @@ export function TransferCard({
   /** Whether the phone app is new enough to be paused. */
   canPause?: boolean
   onPause?: (paused: boolean) => void
+  canCancel?: boolean
+  onCancel?: () => void
 }) {
   const { bytesReceived, bytesTotal, phase, paused = false } = transfer
   const rate = transfer.rate ?? 0
@@ -76,6 +80,14 @@ export function TransferCard({
               title={canPause ? undefined : 'Update the Depot app on the phone to pause transfers'}
             >
               {paused ? 'RESUME' : 'PAUSE'}
+            </button>
+            <button
+              className="xcancel"
+              onClick={onCancel}
+              disabled={!canCancel}
+              title={canCancel ? undefined : 'Update the Depot app on the phone to cancel transfers'}
+            >
+              CANCEL
             </button>
           </>
         )}

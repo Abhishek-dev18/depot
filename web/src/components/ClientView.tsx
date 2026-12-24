@@ -18,6 +18,7 @@ import { NoRoutePanel } from './NoRoutePanel'
 import { isNoDirectLink } from '../transport/link'
 import { retryDelayMs, showsFailure } from './retryPolicy'
 import { PairPanel } from './PairPanel'
+import { LeftPanel } from './LeftPanel'
 import { WaitingPanel } from './WaitingPanel'
 
 interface Props {
@@ -44,6 +45,12 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
   const [connecting, setConnecting] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const [offline, setOffline] = useState(false)
+  /** Something went wrong with a file, while connected. Not a lost connection. */
+  const [notice, setNotice] = useState<string | null>(null)
+  /** Disconnected on purpose, and still paired. */
+  const [left, setLeft] = useState(false)
+  /** Asked to pair afresh, while a phone is still paired. */
+  const [replacing, setReplacing] = useState(false)
   const [attempts, setAttempts] = useState(0)
   /**
    * How many times the Depot has been asked, for the screen to show.
@@ -125,6 +132,7 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
       connectingRef.current = true
       setConnecting(true)
       setFailure(null)
+      setLeft(false)
       await runClientReconnect(signalUrl, depotId, turnConfig, {
         onStatus: push,
         onConnected: ({ connectionType }) => push(`connected (${connectionType})`),
@@ -254,6 +262,9 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
     sessionRef.current?.close()
     sessionRef.current = null
     setSession(null)
+    setNotice(null)
+    setFailure(null)
+    setLeft(true)
     autoConnected.current = true // do not immediately reconnect
     push('disconnected')
   }
@@ -277,13 +288,26 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
     if (depotId) void connect(depotId)
   }
 
-  /** Drop the stored credential and start over with a fresh code. */
+  /**
+   * Show a fresh code. What is paired now stays stored until a new pairing
+   * replaces it, so this can be backed out of.
+   */
   const pairAgain = () => {
+    waitingRef.current?.stopWaiting()
+    waitingRef.current = null
+    setLeft(false)
+    setReplacing(true)
     setNoLink(null)
     setOffline(false)
     setFailure(null)
     setPairings([])
     autoConnected.current = true
+  }
+
+  const keepCurrent = () => {
+    setReplacing(false)
+    autoConnected.current = false
+    refreshPairings()
   }
 
   const startPairing = async () => {
@@ -306,6 +330,7 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
         setSas(null)
         setQr(null)
         setIssuedAt(null)
+        setReplacing(false)
         autoConnected.current = false
         refreshPairings()
       },
@@ -330,7 +355,7 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
   const reportFileError = useCallback(
     (message: string) => {
       push(`error: ${message}`)
-      setFailure(message)
+      setNotice(message)
     },
     [push],
   )
@@ -351,11 +376,11 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
           ) : failed ? (
             <NoRouteBadge />
           ) : offline ? (
-            <NoRouteBadge label="DEPOT OFFLINE" tone="idle" />
+            <NoRouteBadge label="PHONE OFFLINE" tone="idle" />
           ) : connecting || quietlyRetrying ? (
             <NoRouteBadge label="CONNECTING" tone="idle" />
           ) : (
-            <NoRouteBadge label="NOT LINKED" tone="idle" />
+            <NoRouteBadge label={left ? 'DISCONNECTED' : 'NOT PAIRED'} tone="idle" />
           )
         }
         actions={
@@ -385,15 +410,33 @@ export function ClientView({ signalUrl, turnConfig, onOpenSettings, settingsPane
       ) : connecting || quietlyRetrying ? (
         <div className="connecting">
           <div className="connecting-mark" aria-hidden="true" />
-          <div className="pairttl">Reaching your Depot</div>
+          <div className="pairttl">Connecting to your phone</div>
           <p className="pairsub">{lines[lines.length - 1] ?? 'starting'}</p>
         </div>
+      ) : left ? (
+        <LeftPanel onReconnect={retry} onPairAgain={pairAgain} />
       ) : (
-        <PairPanel qr={qr} sas={sas} busy={pairingBusy} issuedAt={issuedAt} onStart={() => void startPairing()} />
+        <PairPanel
+          qr={qr}
+          sas={sas}
+          busy={pairingBusy}
+          issuedAt={issuedAt}
+          onStart={() => void startPairing()}
+          onKeepCurrent={replacing ? keepCurrent : undefined}
+        />
+      )}
+
+      {session && notice && (
+        <div className="notice" role="alert">
+          <span>{notice}</span>
+          <button onClick={() => setNotice(null)} aria-label="Dismiss">
+            ✕
+          </button>
+        </div>
       )}
 
       <details className="wire-log">
-        <summary>Wire log</summary>
+        <summary>Activity log</summary>
         <Log lines={lines} />
       </details>
     </div>

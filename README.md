@@ -71,11 +71,13 @@ six-digit code, or file contents.
 - **Share from the phone.** Share single files, however large, or whole folders. Single
   files are read from where they live, not copied into memory. Folders are browsed
   from the browser.
-- **Send to the phone.** A *Send to Depot* panel in the browser uploads into the app's own
+- **Send to the phone.** The *Send* section in the browser uploads into the app's own
   Inbox, which needs no folder permission, or into any folder you marked writable. Nothing
   is ever overwritten: a second `report.pdf` arrives as `report (1).pdf`.
 - **Received, on the phone.** Uploads appear under *Received*. Tap to open, *Keep* to save
   straight to Downloads, swipe left to clear, or *Clear all*.
+- **Pause or cancel** a large transfer, either way, and drop files anywhere on the page to
+  send them. The phone notifies you when something arrives.
 - **Previews in the browser.** Images, PDFs, text and more open in place, and anything already
   fetched is cached so it opens instantly the second time.
 - **Fast when it can be.** Chunk size adapts to the link (64 KB → 256 KB → 1 MB, capped by what

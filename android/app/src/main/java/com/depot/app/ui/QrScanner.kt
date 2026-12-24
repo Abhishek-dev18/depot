@@ -120,9 +120,8 @@ fun QrScannerScreen(
             } else {
                 FailState(
                     title = "Camera access is off",
-                    body = "Depot reads the Client's code through the camera because that is the " +
-                        "one channel the Signal server cannot reach. Without it, the payload has " +
-                        "to be pasted across by hand.",
+                    body = "Depot needs the camera to scan the code on your computer. Allow it in the " +
+                        "phone's settings, or paste the code by hand instead.",
                     accent = DepotColors.Amber,
                     modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
                 )

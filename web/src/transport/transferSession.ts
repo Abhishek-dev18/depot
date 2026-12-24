@@ -7,7 +7,7 @@ import { LinkSpeed } from './linkSpeed'
 import { maxChunkBytesFor } from './messageSize'
 import { Direction, decodeChunkFrame, decodeCtlFrame, encodeChunkFrame, encodeCtlFrame } from './frame'
 import { buildManifest, hashBytes, type ChunkInfo, type Manifest } from './manifest'
-import type { PauseSwitch } from './pause'
+import { Cancelled, type PauseSwitch } from './pause'
 import type { TransferTiming } from './speed'
 import { validateManifest, validateUploadName } from './validate'
 import type { DataChannels } from './webrtc'
@@ -148,6 +148,13 @@ interface PauseMessage {
   paused: boolean
 }
 
+/** §5.8 — give a transfer up. From the Client only, named as in PAUSE. */
+interface CancelMessage {
+  type: 'CANCEL'
+  transferId?: number
+  uploadId?: number
+}
+
 interface NeedMessage {
   type: 'NEED'
   transferId: number
@@ -169,6 +176,7 @@ type CtlMessage =
   | PreparingMessage
   | SentMessage
   | PauseMessage
+  | CancelMessage
   | NeedMessage
   | PutMessage
   | PutOkMessage
@@ -180,7 +188,7 @@ const OUR_CAPS: CapsMessage = {
   protocolVersion: 1,
   compression: ['deflate', 'none'],
   maxChunkSize: 1024 * 1024,
-  features: ['cdc', 'browse', 'upload', 'pause'],
+  features: ['cdc', 'browse', 'upload', 'pause', 'cancel'],
 }
 
 /**
@@ -805,6 +813,7 @@ export async function runFileSender(
   const transfers = new Map<number, { manifest: Manifest; bytes: Uint8Array }>()
   let nextTransferId = 1
   const pausedTransfers = new Set<number>()
+  const cancelledTransfers = new Set<number>()
   let stopped = false
   // Starts at the floor and is raised by CAPS, rather than starting at
   // our own ceiling: until the peer has said what it accepts, the only
@@ -1099,6 +1108,17 @@ export async function runFileSender(
       return
     }
 
+    if (msg.type === 'CANCEL') {
+      if (msg.transferId !== undefined) cancelledTransfers.add(msg.transferId)
+      const upload = msg.uploadId === undefined ? undefined : uploads.get(msg.uploadId)
+      if (upload && msg.uploadId !== undefined) {
+        // Said by the Client, so there is nothing to tell it.
+        clearTimeout(upload.stall)
+        uploads.delete(msg.uploadId)
+      }
+      return
+    }
+
     if (msg.type === 'PAUSE') {
       if (msg.transferId !== undefined) {
         if (msg.paused) pausedTransfers.add(msg.transferId)
@@ -1125,8 +1145,10 @@ export async function runFileSender(
       for (const index of msg.indices) {
         const info = entry.manifest.chunks[index]
         if (!info) continue
-        while (pausedTransfers.has(msg.transferId) && !stopped) await new Promise((r) => setTimeout(r, 50))
-        if (stopped) return
+        while (pausedTransfers.has(msg.transferId) && !stopped && !cancelledTransfers.has(msg.transferId)) {
+          await new Promise((r) => setTimeout(r, 50))
+        }
+        if (stopped || cancelledTransfers.has(msg.transferId)) return
         const plaintext = entry.bytes.subarray(info.offset, info.offset + info.length)
 
         let payload = plaintext
@@ -1252,6 +1274,9 @@ export interface ClientSession {
 
   /** Whether this Depot knows PAUSE. One that does not would send on regardless. */
   canPause: boolean
+
+  /** The same, for CANCEL. */
+  canCancel: boolean
 
   /**
    * protocol.md §5.10 — offer a file to a directory the Depot said is
@@ -1443,9 +1468,14 @@ export async function openClientSession(
 
     let bytesSent = 0
     for (const index of reply.need) {
-      while (pause?.paused && !refused) {
+      while (pause?.paused && !refused && !pause.cancelled) {
         await pause.whileRunning(10_000)
         patience.restart?.() // nor is this end to give up on the Depot meanwhile
+      }
+      if (pause?.cancelled) {
+        stopWatching?.()
+        await ctl.send({ type: 'CANCEL', uploadId: reply.uploadId }).catch(() => {})
+        throw new Cancelled()
       }
       const info = manifest.chunks[index]
       if (!info) continue
@@ -1505,6 +1535,7 @@ export async function openClientSession(
     list,
     fetch,
     canPause: peerCaps.features?.includes('pause') === true,
+    canCancel: peerCaps.features?.includes('cancel') === true,
     send,
     onChanged,
     onClosed,
@@ -1629,8 +1660,23 @@ async function receiveFile(
           stillWaiting()
           void ctl.send({ type: 'PAUSE', transferId: manifest.transferId, paused }).catch(() => {})
         }
-        stopWatching = pause?.onChange(sayPaused)
+        const stopPause = pause?.onChange(sayPaused)
+        const giveUp = () => {
+          clearTimeout(timer)
+          channels.data.removeEventListener('message', onMessage)
+          void ctl.send({ type: 'CANCEL', transferId: manifest.transferId }).catch(() => {})
+          // Nothing is kept to resume from: it was called off, and half of
+          // a large file is a great deal of a browser's storage.
+          pending = []
+          void dropChunks(allHashes).finally(() => reject(new Cancelled()))
+        }
+        const stopCancel = pause?.onCancel(giveUp)
+        stopWatching = () => {
+          stopPause?.()
+          stopCancel?.()
+        }
         if (pause?.paused) sayPaused(true)
+        if (pause?.cancelled) giveUp()
 
         function finish() {
           clearTimeout(timer)
@@ -1655,6 +1701,7 @@ async function receiveFile(
                 return
               }
 
+              if (pause?.cancelled) return
               outstanding.delete(decoded.chunkIndex)
               pending.push([info.hash, plaintext])
               busyMs += performance.now() - workStarted
