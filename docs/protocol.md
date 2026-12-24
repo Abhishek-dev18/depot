@@ -1,6 +1,6 @@
 # Depot Protocol Specification
 
-**Version:** 0.16 (draft)
+**Version:** 0.17 (draft)
 **Status:** Implemented on both sides
 **Scope:** Device pairing, session establishment, encrypted transport, browsing, revocation.
 
@@ -598,6 +598,14 @@ stopped sending an upload. A Depot that understands it lists `pause` in its
 already on their way still arrive. Neither end may treat silence during a pause
 as a stall. A Depot MUST act on these in the order they arrive.
 
+**`CANCEL` — giving a transfer up.** `{type: "CANCEL", transferId}` or, for an
+upload, `uploadId`, from the Client. The Depot stops sending and answers nothing,
+neither `SENT` nor `ERROR`; an upload's reserved name and whatever had arrived of
+it are discarded. Chunks already on their way are ignored by their `transferId`.
+Offered only where the Depot's `CAPS` features include `cancel`, and only once
+the transfer has an id: a Client that gave up earlier would take the `MANIFEST`
+still to come for the answer to its next request.
+
 **`REJECTED` (§4.2).** Sent by the Depot over the same relay route as
 `CHALLENGE`, carrying its reason in the payload.
 
@@ -990,6 +998,7 @@ whoever builds the Android app against this spec.
 | 0.5 | 2026-09-19 | Add `SHARED_CHANGED` (§5.9): a Depot tells a connected Client its listing is stale rather than leaving it showing a snapshot from when it connected. Advisory and payload-free — the Client re-issues `LIST`. |
 | 0.6 | 2026-09-19 | §5.9: require handles to be stable within a session and to name a file rather than a slot, so a Client can recognise what it already holds and stop fetching the same bytes twice. Both Depot implementations were re-minting on every listing. |
 | 0.7 | 2026-09-20 | §5.9: add the optional, advisory `mime` to a listing entry. Advisory only — a Client may use it to pick among renderers it would already have used, never to parse something it otherwise would not. Added because providers return display names with no extension, leaving a Client unable to identify perfectly ordinary photographs. |
+| 0.17 | 2026-12-24 | §5.8: add `CANCEL`, offered only when the Depot's `CAPS` features include `cancel`. |
 | 0.16 | 2026-12-24 | §5.8: add `PAUSE`, offered only when the Depot's `CAPS` features include `pause`. |
 | 0.15 | 2026-12-24 | §5.8: add the advisory `PREPARING` and `SENT`, and require waits for `MANIFEST` and `PUT_DONE` to measure silence. A phone had twenty seconds in all to read a file and deliver its `MANIFEST`, so a file of a gigabyte or two never started on mobile data. §5.4: the Depot reads the negotiated message size from the SDP instead of assuming 64 KB. §5.5: large files use the largest chunks allowed. Compatible both ways with 0.14. |
 | 0.14 | 2026-09-25 | §5.8: `PART`, so a control message larger than one data-channel message — the `MANIFEST` of a file of a hundred megabytes or so, the `LIST_OK` of a folder of a few thousand files — is sent in pieces instead of refused by the channel. Chunks were already fitted to SCTP's limit; the messages describing them were not. §4: the Depot signs CHALLENGE (`depotSig`) and the Client verifies it against the stored `depotId` before answering. Nothing in §4 authenticated the Depot before — the session keys are ephemeral-only — so whatever answered a `connect` could complete the handshake and collect what the user sent. §7.1: `register` is proved with a signature over a nonce Signal issues, so knowing a `depotId` no longer lets anyone push the Depot off Signal or revoke its Clients there. Not backwards compatible: Client, Depot and Signal must all be at 0.14. |

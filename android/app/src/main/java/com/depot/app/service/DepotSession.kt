@@ -4,6 +4,7 @@ import android.content.Context
 import com.depot.app.pairing.DepotReconnectCallbacks
 import com.depot.app.pairing.DepotReconnectListener
 import com.depot.app.pairing.runDepotReconnectListener
+import com.depot.app.storage.OfferStore
 import com.depot.app.storage.Settings
 import com.depot.app.transport.AndroidDepotSource
 import com.depot.app.transport.AppInbox
@@ -67,6 +68,11 @@ data class SessionState(
     val receivedFiles: List<ReceivedFile> = emptyList(),
     /** The name of one arriving right now, between PUT_OK and PUT_DONE. */
     val receiving: String? = null,
+    /** How much of it is here, from 0 to 1. */
+    val receivingFraction: Float = 0f,
+    /** The file going out right now, and when it started. */
+    val sending: String? = null,
+    val sendingSince: Long = 0,
     val log: List<String> = emptyList(),
     val error: String? = null,
 )
@@ -98,6 +104,7 @@ object DepotSession {
      * CopyOnWrite because the listing is read on a WebRTC thread while
      * the picker adds to it on the main one.
      */
+    private var offersRestored = false
     private val offered = java.util.concurrent.CopyOnWriteArrayList<OfferedFile>()
 
     /** Last progress figure seen per Client, for the running total below. */
@@ -119,19 +126,38 @@ object DepotSession {
      * name and length is the same file as far as anything here can tell,
      * and two identical rows are a worse answer than one.
      */
-    fun addOfferedFiles(files: List<OfferedFile>) {
+    @Synchronized
+    fun addOfferedFiles(context: Context, files: List<OfferedFile>) {
         if (files.isEmpty()) return
+        restoreOffers(context)
         val added = files.filterNot { candidate ->
             offered.any { it.name == candidate.name && it.size == candidate.size }
         }
+        // A second pick of a file already on offer. What it holds is let go,
+        // unless the two are the same underneath and the offer needs it.
+        val inUse = offered.mapNotNull { it.source }.toSet()
+        for (spare in files - added.toSet()) if (spare.source !in inUse) runCatching { spare.release() }
         if (added.isEmpty()) return
         offered.addAll(added)
+        OfferStore.save(context, offered)
         _state.update {
             it.copy(
                 offeredFiles = offered.map { f -> OfferedSummary(f.name, f.size) },
                 log = it.log + added.map { f -> "offering ${f.name} (${f.size} bytes)" },
             )
         }
+        notifySharedChanged()
+    }
+
+    /** Puts back what was on offer when the app last ran. Once per process. */
+    @Synchronized
+    fun restoreOffers(context: Context) {
+        if (offersRestored) return
+        offersRestored = true
+        val kept = runCatching { OfferStore.load(context.applicationContext) }.getOrDefault(emptyList())
+        if (kept.isEmpty()) return
+        offered.addAll(kept)
+        _state.update { it.copy(offeredFiles = offered.map { f -> OfferedSummary(f.name, f.size) }) }
         notifySharedChanged()
     }
 
@@ -216,10 +242,12 @@ object DepotSession {
     }
 
     /** Stops offering one of them, without touching the rest. */
-    fun removeOfferedFile(name: String, size: Long) {
+    @Synchronized
+    fun removeOfferedFile(context: Context, name: String, size: Long) {
         val doomed = offered.filter { it.name == name && it.size == size }
         if (doomed.isEmpty()) return
         offered.removeAll(doomed)
+        OfferStore.save(context, offered)
         for (file in doomed) runCatching { file.release() }
         _state.update {
             it.copy(
@@ -320,6 +348,7 @@ object DepotSession {
      * is not hammered.
      */
     private suspend fun supervise(app: Context, signalUrl: String) {
+        restoreOffers(app)
         var backoffMs = 1_000L
         while (currentCoroutineContext().isActive && wantListening) {
             val dropped = CompletableDeferred<String>()
@@ -431,7 +460,40 @@ object DepotSession {
         }
 
         override fun onIncomingStarted(clientId: String, name: String) {
-            _state.update { it.copy(receiving = name, log = it.log + "receiving $name") }
+            _state.update { it.copy(receiving = name, receivingFraction = 0f, log = it.log + "receiving $name") }
+        }
+
+        override fun onIncomingProgress(clientId: String, name: String, received: Long, total: Long) {
+            val fraction = if (total > 0) (received.toFloat() / total).coerceIn(0f, 1f) else 0f
+            _state.update { if (it.receiving == name) it.copy(receivingFraction = fraction) else it }
+        }
+
+        override fun onIncomingFailed(clientId: String, name: String, why: String) {
+            _state.update {
+                it.copy(
+                    receiving = if (it.receiving == name) null else it.receiving,
+                    log = it.log + "$name did not arrive: $why",
+                )
+            }
+        }
+
+        override fun onServing(clientId: String, name: String, size: Long) {
+            synchronized(this@DepotSession) { lastProgress.remove(clientId) }
+            _state.update {
+                it.copy(
+                    sending = name,
+                    sendingSince = System.currentTimeMillis(),
+                    bytesSent = 0,
+                    bytesTotal = size,
+                    progressIndex = 0,
+                    progressTotal = 1,
+                )
+            }
+        }
+
+        override fun onServed(clientId: String) {
+            persistMoved()
+            _state.update { it.copy(sending = null, progressIndex = 0, progressTotal = 0) }
         }
 
         override fun onIncomingStored(
@@ -451,6 +513,7 @@ object DepotSession {
                     log = it.log + "received $name into $folder",
                 )
             }
+            appContext?.let { ArrivalNotice.arrived(it, name, size) }
         }
     }
 
@@ -472,7 +535,9 @@ object DepotSession {
                 connected = emptyMap(),
                 progressIndex = 0,
                 progressTotal = 0,
-                log = it.log + "stopped listening",
+                sending = null,
+                receiving = null,
+                log = it.log + "went offline",
             )
         }
     }

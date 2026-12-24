@@ -20,10 +20,10 @@ export function WaitingPanel({ attempts, onRetryNow, onPairAgain }: Props) {
       <div className="waitmark" aria-hidden="true">
         <i />
       </div>
-      <div className="failttl">Waiting for your Depot</div>
+      <div className="failttl">Waiting for your phone</div>
       <p className="failsub">
-        Open Depot on your phone and start the terminal. This page keeps looking, and connects on its own
-        the moment it appears — you do not need to reload.
+        Open Depot on your phone and tap <b>Go online</b>. This page keeps looking and connects by itself, so
+        there is no need to reload.
       </p>
       <div className="tick">
         {attempts <= 1 ? 'CHECKING' : `CHECKED ${attempts} TIMES · STILL OFFLINE`}
@@ -34,14 +34,14 @@ export function WaitingPanel({ attempts, onRetryNow, onPairAgain }: Props) {
           <div className="oi">▲</div>
           <div>
             <div>Check again now</div>
-            <div className="od">THE PHONE MUST BE ON THE SAME SIGNAL SERVER</div>
+            <div className="od">THE PHONE NEEDS TO BE ONLINE, ON ANY NETWORK</div>
           </div>
         </button>
         <button className="opt" onClick={onPairAgain}>
           <div className="oi">◆</div>
           <div>
-            <div>Pair with a different Depot</div>
-            <div className="od">REPLACES THE CREDENTIAL THIS BROWSER HOLDS</div>
+            <div>Pair a different phone</div>
+            <div className="od">OR THIS ONE AGAIN, IF YOU REINSTALLED THE APP</div>
           </div>
         </button>
       </div>

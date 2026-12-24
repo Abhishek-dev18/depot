@@ -57,7 +57,7 @@ fun GrantsScreen(
     Column(modifier.fillMaxSize().background(DepotColors.Bg).statusBarsPadding()) {
         AppBar(
             title = "Shared folders",
-            sub = "WHAT CLIENTS CAN SEE",
+            sub = "WHAT YOUR BROWSERS CAN SEE",
             action = {
                 IcoButton(onClick = onBack) { IconBack(DepotColors.Ink2, 16.dp) }
             },
@@ -72,7 +72,7 @@ fun GrantsScreen(
             if (grants.isEmpty() && offeredFiles.isEmpty()) {
                 SectionLabel("NOTHING SHARED")
                 Text(
-                    "A Client that connects right now would see an empty Depot. " +
+                    "A linked browser would see an empty list right now. " +
                         "Add a folder and it becomes browsable — nothing else does.",
                     style = DepotType.Body.copy(fontSize = 13.sp),
                     color = DepotColors.Ink3,
@@ -153,9 +153,9 @@ fun GrantsScreen(
                 )
             }
             ListRow(
-                name = if (offeredFiles.isEmpty()) "Offer files instead" else "Add more files",
+                name = if (offeredFiles.isEmpty()) "Share single files" else "Add more files",
                 meta = if (offeredFiles.isEmpty()) {
-                    "WITHOUT GRANTING A WHOLE FOLDER"
+                    "PICK PHOTOS OR ANY OTHER FILES"
                 } else {
                     "PICK SEVERAL AT ONCE · ADDS TO THE LIST ABOVE"
                 },
@@ -166,8 +166,7 @@ fun GrantsScreen(
 
             SectionLabel("NOT SHARED")
             Text(
-                "Everything else on this phone stays invisible. A Client is never given " +
-                    "a name for anything outside this list, so there is nothing for it to ask for.",
+                "Everything else on this phone stays private. Browsers can only see what is in this list.",
                 style = DepotType.Body.copy(fontSize = 13.sp),
                 color = DepotColors.Ink3,
             )

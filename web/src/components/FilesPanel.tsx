@@ -15,12 +15,13 @@ import {
 } from '../autoReceive'
 import { heldFor, keyFor, type HeldFile } from '../heldFiles'
 import { previewBlockedReason } from '../preview'
+import { useFileDrop } from '../hooks/useFileDrop'
 import { CACHE_CLEARED_EVENT, clearAllCached, deleteCachedFile, listCachedFiles, putCachedFile } from '../storage/fileCache'
 import { Dialog } from './Dialog'
 import { PreviewOverlay } from './PreviewOverlay'
 import { Thumb } from './Thumb'
 import { TransferCard, type TransferState } from './TransferCard'
-import { PauseSwitch } from '../transport/pause'
+import { Cancelled, PauseSwitch } from '../transport/pause'
 import { limitedBy, SpeedWindow, type TransferTiming } from '../transport/speed'
 
 /**
@@ -35,7 +36,7 @@ interface Outgoing {
   name: string
   size: number
   to: string
-  state: 'waiting' | 'sending' | 'sent' | 'failed'
+  state: 'waiting' | 'sending' | 'sent' | 'failed' | 'cancelled'
   storedAs?: string
   error?: string
 }
@@ -118,6 +119,11 @@ function progressMeter(
   }
 }
 
+/** The transport's reasons are written for the log; this makes one fit to follow another. */
+function sentence(reason: string): string {
+  return `${reason.charAt(0).toUpperCase()}${reason.slice(1).replace(/\.$/, '')}.`
+}
+
 const LIMITED_BY = {
   connection: 'the network was the limit',
   phone: 'the phone was the limit',
@@ -158,6 +164,8 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   const [restored, setRestored] = useState(false)
   const [autoReceive] = useAutoReceive()
   const [retries, setRetries] = useState<Retry[]>([])
+  /** Every try failed. Their rows say so, and offer another. */
+  const [gaveUp, setGaveUp] = useState<string[]>([])
   /** Marks live outside React; this redraws after changing one directly. */
   const [, redraw] = useState(0)
   /** Left alone by auto-receive: `retries` has it, or every try has failed. */
@@ -440,13 +448,23 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
    */
   const bring = async (entry: DirEntry, then: Then, tries = 0) => {
     setRetries((prev) => prev.filter((r) => r.entry.handle !== entry.handle))
+    setGaveUp((prev) => prev.filter((key) => key !== keyFor(entry)))
     const file = heldFor(receivedRef.current, entry) ?? (await fetchFile(entry))
+    if (file instanceof Cancelled) {
+      log(`${entry.name}: cancelled`)
+      return
+    }
     if (file instanceof Error) {
       // The pieces that did arrive are kept, so a further try carries on
       // from there. One the phone no longer has is not worth another.
       const wait = file.message === 'no such file' ? undefined : RETRY_AFTER_MS[tries]
       if (wait === undefined) {
-        onError(`${entry.name}: ${file.message}`)
+        setGaveUp((prev) => [...prev, keyFor(entry)])
+        onError(
+          file.message === 'no such file'
+            ? `${entry.name} is no longer shared on the phone.`
+            : `${entry.name} could not be fetched. ${sentence(file.message)}`,
+        )
         return
       }
       log(`${entry.name}: ${file.message} — trying again in ${wait / 1000}s`)
@@ -561,7 +579,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   function clearReceived(): void {
     // Announces itself; the listener below empties the list.
     clearAllCached().catch(() =>
-      onError('this browser would not delete the files it holds — reload the page and clear them again'),
+      onError('This browser would not delete the files it holds. Reload the page and clear them again.'),
     )
   }
 
@@ -593,14 +611,14 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     const listed = await refresh()
     const entry = listed?.find((e) => e.kind === 'file' && keyFor(e) === key)
     if (!entry) {
-      onError('that file is no longer in this listing')
+      onError('That file is no longer shared on the phone.')
       return
     }
     // Dropped first, so the fetch is not short-circuited by the very copy
     // it is meant to replace.
     setReceived((prev) => prev.filter((f) => f.key !== key))
     const again = await fetchFile(entry)
-    if (again instanceof Error) onError(again.message)
+    if (again instanceof Error && !(again instanceof Cancelled)) onError(`${entry.name} could not be fetched. ${sentence(again.message)}`)
   }
 
   /**
@@ -617,56 +635,42 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   const sendTarget =
     destinations.find((d) => d.handle === sendTo) ?? (destinations.length > 0 ? destinations[0] : undefined)
 
+  /** Files given to this page to send, in order, that have not gone yet. */
+  const [queue, setQueue] = useState<{ id: number; file: File; to: DirEntry }[]>([])
+
   /**
-   * Hands several files over at once, sent one after another.
+   * Hands files over to be sent, one after another.
    *
    * In sequence rather than together: two uploads racing share one data
-   * channel and one pair of hands at the other end, so they would take
-   * the same total time while each looked stuck.
+   * channel and one pair of hands at the other end, so they would take the
+   * same total time while each looked stuck. More can be added at any time,
+   * and a file on its way here is let finish first.
    */
-  const sendAll = async (files: FileList | null) => {
-    const picked = [...(files ?? [])]
-    // A ref, and over the whole queue rather than one file: `uploading`
-    // goes back to null between two files, so a control disabled on it
-    // alone is live for a moment in the middle of a run.
-    if (picked.length === 0 || !sendTarget || sendingRef.current) return
-    sendingRef.current = true
-    const to = sendTarget
-    const queued: Outgoing[] = picked.map((file, i) => ({
-      id: nowMs() + i,
-      name: file.name,
-      size: file.size,
-      to: to.name,
-      state: 'waiting',
-    }))
-    setOutbox((prev) => [...queued, ...prev])
-
-    try {
-      for (const [i, file] of picked.entries()) {
-        const id = queued[i].id
-        const mark = (patch: Partial<Outgoing>) =>
-          setOutbox((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)))
-        mark({ state: 'sending' })
-        try {
-          await uploadOne(file, to)
-          // uploadOne records the name it was stored under; read it back
-          // from there rather than duplicating the rule about renaming.
-          mark({ state: 'sent', storedAs: lastStoredRef.current ?? file.name })
-        } catch (err) {
-          // One file failing is not the queue failing: the rest still go.
-          mark({ state: 'failed', error: err instanceof Error ? err.message : String(err) })
-        }
-      }
-    } finally {
-      // Released here and not after the loop, so an unexpected throw
-      // cannot leave the control shut for the rest of the session.
-      sendingRef.current = false
+  const sendFiles = (picked: File[]) => {
+    if (picked.length === 0) return
+    setSection('send')
+    if (!sendTarget) {
+      onError('Your phone is not accepting files right now.')
+      return
     }
+    const to = sendTarget
+    const added = picked.map((file) => ({ id: nextId.current++, file, to }))
+    setQueue((prev) => [...prev, ...added])
+    setOutbox((prev) => [
+      ...added.map(({ id, file }): Outgoing => ({ id, name: file.name, size: file.size, to: to.name, state: 'waiting' })),
+      ...prev,
+    ])
   }
+
+  const dropping = useFileDrop((files, folders) => {
+    if (folders > 0) onError('Folders cannot be sent yet. Drop the files inside it, or a ZIP of it.')
+    sendFiles(files)
+  })
 
   /** What the Depot called the file it most recently accepted. */
   const lastStoredRef = useRef<string | null>(null)
   const sendingRef = useRef(false)
+  const nextId = useRef(1)
 
   const uploadOne = async (file: File, to: DirEntry): Promise<void> => {
     const startedAt = nowMs()
@@ -697,7 +701,9 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
       )
       await refresh()
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err))
+      if (!(err instanceof Cancelled)) {
+        onError(`${file.name} could not be sent. ${sentence(err instanceof Error ? err.message : String(err))}`)
+      }
       // Rethrown as well as reported: the queue needs to mark this one
       // failed and carry on with the rest.
       throw err
@@ -705,6 +711,31 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
       setUploading(null)
     }
   }
+
+  useEffect(() => {
+    if (queue.length === 0 || sendingRef.current || pending !== null) return
+    sendingRef.current = true
+    const { id, file, to } = queue[0]
+    const mark = (patch: Partial<Outgoing>) =>
+      setOutbox((prev) => prev.map((o) => (o.id === id ? { ...o, ...patch } : o)))
+    // Out of the effect itself, which must not set state as it runs.
+    void Promise.resolve().then(async () => {
+      mark({ state: 'sending' })
+      try {
+        await uploadOne(file, to)
+        // uploadOne records the name it was stored under; read it back
+        // from there rather than duplicating the rule about renaming.
+        mark({ state: 'sent', storedAs: lastStoredRef.current ?? file.name })
+      } catch (err) {
+        // One file failing is not the queue failing: the rest still go.
+        if (err instanceof Cancelled) mark({ state: 'cancelled' })
+        else mark({ state: 'failed', error: err instanceof Error ? err.message : String(err) })
+      } finally {
+        sendingRef.current = false
+        setQueue((prev) => prev.slice(1))
+      }
+    })
+  })
 
   // A small file just loads, and its row says so. Only a large one takes
   // long enough for its progress, and a way to pause it, to be worth the room.
@@ -771,6 +802,14 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
 
   return (
     <div className="wbody">
+        {dropping && (
+          <div className="dropzone" role="status">
+            <div>
+              <b>Drop to send</b>
+              <span>{sendTarget ? `Into ${sendTarget.name} on your phone` : 'Your phone is not accepting files right now'}</span>
+            </div>
+          </div>
+        )}
         <nav className="side" aria-label="Depot">
           <button
             className={section === 'receive' && !inInbox ? 'si on' : 'si'}
@@ -893,7 +932,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                 {loading && <div className="fr fr-note">Listing…</div>}
                 {!loading && rows.length === 0 && removedHere.length === 0 && (
                   <div className="fr fr-note">
-                    {atRoot ? 'Nothing here yet. Share a file on the phone and it shows up here.' : 'Empty.'}
+                    {atRoot ? 'Nothing here yet. Share a file on your phone and it shows up here.' : 'Empty.'}
                   </div>
                 )}
                 {!loading &&
@@ -966,7 +1005,17 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                                 big ? 'Bring it over and save it to this computer' : 'Bring it over without opening it'
                               }
                             >
-                              {busy ? 'RECEIVING' : queued ? 'NEXT' : retrying ? 'TRYING AGAIN' : big ? 'DOWNLOAD' : 'FETCH'}
+                              {busy
+                                ? 'RECEIVING'
+                                : queued
+                                  ? 'NEXT'
+                                  : retrying
+                                    ? 'TRYING AGAIN'
+                                    : gaveUp.includes(keyFor(entry))
+                                      ? 'TRY AGAIN'
+                                      : big
+                                        ? 'DOWNLOAD'
+                                        : 'FETCH'}
                             </button>
                           )}
                         </div>
@@ -987,31 +1036,30 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
             </>
           ) : (
             <div className="sendbox">
-              <div className="sl">SEND TO DEPOT</div>
+              <div className="sl">SEND TO YOUR PHONE</div>
               {destinations.length === 0 ? (
                 <p className="sendnote">
-                  This Depot is not accepting files. On the phone: <b>Shared folders</b>, pick a
+                  Your phone is not accepting files. On the phone: <b>Shared folders</b>, pick a
                   folder, then turn on <b>Accept files into this folder</b>. Granting a folder to
                   read from is deliberately not the same question.
                 </p>
               ) : (
                 <>
                   <div className="sendrow">
-                    <label className={uploading ? 'upbtn busy' : 'upbtn'}>
+                    <label className="upbtn">
                       <input
                         type="file"
                         multiple
-                        disabled={sending || uploading !== null || pending !== null}
                         onChange={(e) => {
-                          void sendAll(e.target.files)
+                          sendFiles([...(e.target.files ?? [])])
                           e.target.value = ''
                         }}
                       />
-                      {uploading ? `SENDING ${uploading.name}` : 'CHOOSE FILES TO SEND'}
+                      CHOOSE FILES TO SEND
                     </label>
                     {destinations.length === 1 ? (
                       <span className="uphint">
-                        Into <b>{sendTarget?.name}</b>. Nothing is ever overwritten.
+                        or drop them anywhere on this page. They go into <b>{sendTarget?.name}</b> on your phone.
                       </span>
                     ) : (
                       <label className="sendpick">
@@ -1045,6 +1093,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                                 ? `SENT AS ${o.storedAs} · THAT NAME WAS TAKEN`
                                 : `SENT · IN ${o.to.toUpperCase()}`)}
                             {o.state === 'failed' && (o.error ?? 'FAILED')}
+                          {o.state === 'cancelled' && 'CANCELLED'}
                           </span>
                         </div>
                       ))}
@@ -1071,12 +1120,14 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
           onRefetch={() => void refetch(previewFile.key)}
         />
       )}
-      {transfer && showsProgress && <TransferCard transfer={transfer} canPause={session.canPause} onPause={(p) => downPause.current?.set(p)} />}
+      {transfer && showsProgress && <TransferCard transfer={transfer} canPause={session.canPause} onPause={(p) => downPause.current?.set(p)} canCancel={session.canCancel} onCancel={() => downPause.current?.cancel()} />}
       {uploading && <TransferCard
           transfer={uploading}
           direction="up"
           canPause={session.canPause}
           onPause={(p) => upPause.current?.set(p)}
+          canCancel={session.canCancel}
+          onCancel={() => upPause.current?.cancel()}
         />}
     </div>
   )

@@ -141,10 +141,10 @@ fun DepotApp(
             HomeScreen(
                 state = state,
                 onToggleListening = {
-                    // Nothing to register with yet: send the user where
-                    // they can say so rather than raising an error at them.
+                    // Nowhere to connect to yet. The code on the web page
+                    // carries the address, so scanning it is the way on.
                     if (state.listeningAs == null && state.signalUrl.isBlank()) {
-                        settingsOpen = true
+                        scanning = true
                     } else {
                         onToggleListening()
                     }

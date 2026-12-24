@@ -81,7 +81,7 @@ fun ApproveSheet(
     BottomSheet(modifier = modifier) {
         SheetKicker("VERIFY BEFORE APPROVING")
         Text(
-            "A Client wants to link",
+            "A browser wants to link",
             style = DepotType.Title,
             color = DepotColors.Ink,
             modifier = Modifier.padding(top = 13.dp),
@@ -90,7 +90,7 @@ fun ApproveSheet(
             // Not a location or a device name: the Depot genuinely does
             // not know either yet, and printing an unverified claim here
             // would undercut the comparison the screen is asking for.
-            "VIA ${via.ifBlank { "SIGNAL" }}\nREQUESTED JUST NOW",
+            "THROUGH ${via.substringAfter("://").substringBefore("/").ifBlank { "DEPOT" }}\nJUST NOW",
             style = DepotType.FactSmall,
             color = DepotColors.Ink3,
             modifier = Modifier.padding(top = 6.dp),
@@ -107,7 +107,7 @@ fun ApproveSheet(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
-                "DOES THE CLIENT SHOW THIS NUMBER?",
+                "DOES THE BROWSER SHOW THIS NUMBER?",
                 style = DepotType.Label.copy(letterSpacing = 0.13.em),
                 color = DepotColors.Ink2,
                 textAlign = TextAlign.Center,
@@ -180,7 +180,7 @@ fun PairedSheet(
             Column {
                 Text("Linked", style = DepotType.Title, color = DepotColors.Ink)
                 Text(
-                    "THIS CLIENT CAN NOW RECONNECT ON ITS OWN",
+                    "IT CONNECTS BY ITSELF FROM NOW ON",
                     style = DepotType.Label.copy(letterSpacing = 0.1.em),
                     color = DepotColors.Ink3,
                     modifier = Modifier.padding(top = 3.dp),
@@ -237,8 +237,8 @@ fun LinkFailSheet(
                 onClick = onRetry,
             )
             OptionRow(
-                title = "Check both devices reach the same Signal server",
-                detail = "SETTINGS › SIGNAL SERVER · THE QR CARRIES THIS ADDRESS",
+                title = "Check that both are on the internet",
+                detail = "THE PHONE AND THE COMPUTER · ANY NETWORK WILL DO",
                 icon = { IconDiamond(DepotColors.Amber, 16.dp) },
                 onClick = onClose,
             )
@@ -262,7 +262,7 @@ fun PasteSheet(
     modifier: Modifier = Modifier,
 ) {
     BottomSheet(modifier = modifier, onDismiss = onCancel) {
-        SheetKicker("FALLBACK · PASTE THE PAYLOAD", color = DepotColors.Ink3)
+        SheetKicker("WITHOUT THE CAMERA", color = DepotColors.Ink3)
         Text(
             "Paste instead",
             style = DepotType.Title,
@@ -270,8 +270,8 @@ fun PasteSheet(
             modifier = Modifier.padding(top = 13.dp),
         )
         Text(
-            "Scanning is what keeps the Signal server out of the exchange. " +
-                "Use this only when there is no camera to point at the code.",
+            "Copy the text under the code on the Depot page, and paste it here. " +
+                "Scanning is safer, so use this only if the camera does not work.",
             style = DepotType.Body.copy(fontSize = 13.sp),
             color = DepotColors.Ink3,
             modifier = Modifier.padding(top = 6.dp, bottom = 16.dp),

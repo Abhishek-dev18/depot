@@ -81,6 +81,12 @@ interface DepotReconnectCallbacks {
      */
     fun onIncomingStarted(clientId: String, name: String) = Unit
     fun onIncomingStored(clientId: String, name: String, size: Long, folder: String, where: String?) = Unit
+    fun onIncomingProgress(clientId: String, name: String, received: Long, total: Long) = Unit
+    fun onIncomingFailed(clientId: String, name: String, why: String) = Unit
+
+    /** A file has started, or stopped, going out to a Client. */
+    fun onServing(clientId: String, name: String, size: Long) = Unit
+    fun onServed(clientId: String) = Unit
 }
 
 class DepotReconnectListener(
@@ -322,6 +328,22 @@ private suspend fun handleIncoming(
 
                 override fun onUploadStored(name: String, size: Long, folder: String, where: String?) {
                     cb.onIncomingStored(clientId, name, size, folder, where)
+                }
+
+                override fun onUploadProgress(name: String, received: Long, total: Long) {
+                    cb.onIncomingProgress(clientId, name, received, total)
+                }
+
+                override fun onUploadFailed(name: String, why: String) {
+                    cb.onIncomingFailed(clientId, name, why)
+                }
+
+                override fun onServing(name: String, size: Long) {
+                    cb.onServing(clientId, name, size)
+                }
+
+                override fun onServed() {
+                    cb.onServed(clientId)
                 }
             },
         )

@@ -24,12 +24,12 @@ export function NoRoutePanel({ message, attempts, onRetry, onSettings }: Props) 
     <div className="failwrap">
       <div className="failic">!</div>
       <div className="failttl">
-        {timedOut ? 'Your Depot didn\u2019t answer' : 'Couldn\u2019t reach your Depot'}
+        {timedOut ? 'Your phone didn\u2019t answer' : 'Couldn\u2019t reach your phone'}
       </div>
       <p className="failsub">
         {timedOut
-          ? 'The phone is registered, so the two can see each other — it just did not reply in time. A Depot that has only just been switched on takes a moment to be ready.'
-          : 'Your network wouldn\u2019t allow a link to the phone right now. This usually means it is on mobile data behind carrier NAT, or the two devices are on networks that cannot see each other.'}
+          ? 'The phone is online but did not reply in time. If it has only just gone online, give it a moment.'
+          : 'Your phone is online, but one of the two networks is blocking a direct link between them. Mobile data and office networks sometimes do.'}
       </p>
       <p className="failwhy">{message}</p>
       <div className="tick">
@@ -50,7 +50,7 @@ export function NoRoutePanel({ message, attempts, onRetry, onSettings }: Props) 
           <div className="oi">◆</div>
           <div>
             <div>Add your own relay server</div>
-            <div className="od">CONNECTION SETTINGS › TURN · YOUR SERVER, YOUR DATA</div>
+            <div className="od">SETTINGS › ADVANCED · YOUR SERVER, YOUR DATA</div>
           </div>
         </button>
       </div>

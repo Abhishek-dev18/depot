@@ -92,8 +92,7 @@ fun DeviceSheet(
 
         if (device.revoked) {
             Text(
-                "This device's credential is no longer honoured. It can be linked " +
-                    "again from scratch, with a fresh code and a fresh comparison.",
+                "This device can no longer connect. To use it again, link it with a new code.",
                 style = DepotType.Body.copy(fontSize = 13.sp),
                 color = DepotColors.Ink3,
                 modifier = Modifier.padding(bottom = 18.dp),
@@ -137,7 +136,7 @@ fun DeviceSheet(
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 SheetButton(
-                    "Revoke",
+                    "Remove access",
                     primary = false,
                     onClick = { confirmingRevoke = true },
                     modifier = Modifier.weight(1f),

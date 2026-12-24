@@ -1,5 +1,6 @@
 package com.depot.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -25,7 +26,10 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.key
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -54,6 +58,7 @@ import com.depot.app.ui.components.ListRow
 import com.depot.app.ui.components.PulseRow
 import com.depot.app.ui.components.RowTile
 import com.depot.app.ui.components.SectionLabel
+import com.depot.app.ui.components.SheetButton
 import com.depot.app.ui.components.StateDot
 import com.depot.app.ui.components.StatusHero
 import com.depot.app.ui.components.formatBytes
@@ -87,11 +92,12 @@ fun HomeScreen(
     modifier: Modifier = Modifier,
 ) {
     val listening = state.listeningAs != null
+    var deleting by remember { mutableStateOf<List<ReceivedFile>>(emptyList()) }
 
     Column(modifier.fillMaxSize().background(DepotColors.Bg).statusBarsPadding()) {
         AppBar(
             title = "Depot",
-            sub = if (listening) "TERMINAL ONLINE" else "TERMINAL OFFLINE",
+            sub = if (listening) "ONLINE" else "OFFLINE",
             subColor = if (listening) DepotColors.Green else DepotColors.Ink3,
             leading = { BrandMark(size = 32.dp) },
             action = {
@@ -109,7 +115,7 @@ fun HomeScreen(
         ) {
             StatusHeroCard(state = state, onClick = onToggleListening)
 
-            if (state.progressTotal > 0) {
+            if (state.sending != null) {
                 Spacer(Modifier.height(12.dp))
                 TransferCard(state)
             }
@@ -134,18 +140,25 @@ fun HomeScreen(
                                 style = DepotType.Label,
                                 color = DepotColors.Red,
                                 modifier = Modifier
-                                    .clickable(onClick = onClearReceived)
+                                    .clickable(onClick = { deleting = state.receivedFiles })
                                     .padding(start = 12.dp),
                             )
                         }
                     },
                 )
-                state.receiving?.let { name -> ReceivingRow(name) }
+                state.receiving?.let { name -> ReceivingRow(name, state.receivingFraction) }
                 for (file in state.receivedFiles) {
                     // Keyed, or a row swiped away hands its dismissal
                     // state to whichever row slides up into its place.
                     key(file.name, file.at) {
-                        SwipeAwayRow(onSwiped = { onRemoveReceived(file) }) {
+                        SwipeAwayRow(
+                            // One with no other copy is asked about first.
+                            onSwiped = {
+                                val safe = file.hasOtherCopy()
+                                if (safe) onRemoveReceived(file) else deleting = listOf(file)
+                                safe
+                            },
+                        ) {
                             ReceivedFileRow(
                                 file = file,
                                 onOpen = { onOpenReceived(file) },
@@ -178,7 +191,37 @@ fun HomeScreen(
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 16.dp),
         ) {
-            Cta(text = "Link a device", onClick = onLinkDevice)
+            if (!listening && state.devices.isNotEmpty()) {
+                // Offline with something linked, going online is what the
+                // visit is usually for.
+                Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                    SheetButton("Link a device", primary = false, onClick = onLinkDevice, modifier = Modifier.weight(1f))
+                    SheetButton("Go online", primary = true, onClick = onToggleListening, modifier = Modifier.weight(1f))
+                }
+            } else {
+                Cta(text = "Link a device", onClick = onLinkDevice)
+            }
+        }
+    }
+
+    if (deleting.isNotEmpty()) {
+        BackHandler { deleting = emptyList() }
+        val all = deleting.size == state.receivedFiles.size && deleting.size > 1
+        if (deleting.all { it.hasOtherCopy() }) {
+            // Nothing would be lost, so there is nothing to ask.
+            LaunchedEffect(deleting) {
+                onClearReceived()
+                deleting = emptyList()
+            }
+        } else {
+            ConfirmDelete(
+                files = deleting,
+                onDelete = {
+                    if (all) onClearReceived() else deleting.forEach(onRemoveReceived)
+                    deleting = emptyList()
+                },
+                onClose = { deleting = emptyList() },
+            )
         }
     }
 }
@@ -202,7 +245,7 @@ private fun StatusHeroCard(state: DepotUiState, onClick: () -> Unit) {
         onClick = onClick,
     ) {
         PulseRow(
-            text = if (listening) "ACCEPTING CONNECTIONS" else "OFFLINE · TAP TO START",
+            text = if (listening) "ONLINE · TAP TO GO OFFLINE" else "OFFLINE · TAP TO GO ONLINE",
             color = if (listening) DepotColors.Green else DepotColors.Ink3,
             glow = if (listening) DepotColors.GreenGlow else Color.Transparent,
         )
@@ -264,9 +307,8 @@ private fun StatusHeroCard(state: DepotUiState, onClick: () -> Unit) {
 private fun TransferCard(state: DepotUiState) {
     // The clock advances with each progress report rather than on a timer:
     // progress is the only thing that changes the numbers anyway.
-    val startedAt = remember(state.bytesTotal, state.offeredFiles.size) { System.currentTimeMillis() }
     val now = remember(state.bytesSent) { System.currentTimeMillis() }
-    val elapsed = (now - startedAt).coerceAtLeast(1L)
+    val elapsed = (now - state.sendingSince).coerceAtLeast(1L)
     val rate = state.bytesSent * 1000.0 / elapsed
     val fraction =
         if (state.bytesTotal > 0) (state.bytesSent.toFloat() / state.bytesTotal).coerceIn(0f, 1f) else 0f
@@ -282,7 +324,7 @@ private fun TransferCard(state: DepotUiState) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                state.offeredFiles.firstOrNull()?.name ?: "Transferring",
+                state.sending ?: "Sending",
                 style = DepotType.RowName.copy(fontSize = 15.sp),
                 color = DepotColors.Ink,
                 maxLines = 1,
@@ -372,7 +414,7 @@ private fun SharedSummaryRow(state: DepotUiState, onOpen: () -> Unit) {
     val sharing = folders > 0 || files.isNotEmpty()
 
     val meta = when {
-        !sharing -> "A CLIENT WOULD SEE AN EMPTY DEPOT"
+        !sharing -> "BROWSERS SEE AN EMPTY LIST"
         folders == 0 -> {
             val count = if (files.size == 1) "ONE FILE" else "${files.size} FILES"
             "$count · ${formatBytes(fileBytes)}"
@@ -419,7 +461,7 @@ private fun SingleFileRow(state: DepotUiState, onPickFile: () -> Unit) {
             else -> "${files.size} files shared"
         },
         meta = if (files.isEmpty()) {
-            "WITHOUT GRANTING A WHOLE FOLDER"
+            "PICK PHOTOS OR ANY OTHER FILES"
         } else {
             "${formatBytes(total)} · TAP TO ADD MORE"
         },
@@ -440,10 +482,10 @@ private fun SingleFileRow(state: DepotUiState, onPickFile: () -> Unit) {
  * says "receiving" rather than naming a place to find it.
  */
 @Composable
-private fun ReceivingRow(name: String) {
+private fun ReceivingRow(name: String, fraction: Float) {
     ListRow(
         name = name,
-        meta = "RECEIVING…",
+        meta = if (fraction > 0f) "RECEIVING · ${(fraction * 100).toInt()}%" else "RECEIVING…",
         nameColor = DepotColors.Ink2,
         metaColor = DepotColors.Amber,
         leading = { RowTile { IconUp(DepotColors.Amber, 18.dp) } },
@@ -458,15 +500,11 @@ private fun ReceivingRow(name: String) {
  * the only copy the phone has.
  */
 @Composable
-private fun SwipeAwayRow(onSwiped: () -> Unit, content: @Composable () -> Unit) {
+private fun SwipeAwayRow(onSwiped: () -> Boolean, content: @Composable () -> Unit) {
     val state = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
-            if (value == SwipeToDismissBoxValue.EndToStart) {
-                onSwiped()
-                true
-            } else {
-                false
-            }
+            // False springs it back, which is right while it is being asked about.
+            value == SwipeToDismissBoxValue.EndToStart && onSwiped()
         },
     )
     SwipeToDismissBox(

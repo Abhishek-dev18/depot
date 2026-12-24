@@ -9,6 +9,8 @@ interface Props {
   busy: boolean
   issuedAt: number | null
   onStart: () => void
+  /** Offered while another phone is still paired, as a way back to it. */
+  onKeepCurrent?: () => void
 }
 
 /**
@@ -18,7 +20,7 @@ interface Props {
  * life, and a code that has quietly expired looks exactly like a code that
  * is being ignored by the phone — the timer is what tells those apart.
  */
-export function PairPanel({ qr, sas, busy, issuedAt, onStart }: Props) {
+export function PairPanel({ qr, sas, busy, issuedAt, onStart, onKeepCurrent }: Props) {
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
@@ -37,15 +39,20 @@ export function PairPanel({ qr, sas, busy, issuedAt, onStart }: Props) {
           <div className="qr-placeholder" />
         </div>
         <div className="pairhead">
-          <div className="pairttl">Link this browser to your Depot</div>
+          <div className="pairttl">Pair this browser with your phone</div>
           <p className="pairsub">
-            Your phone is the server. This browser holds nothing but a credential, and files pass
-            between the two without touching anyone else&rsquo;s machine.
+            Files go straight between the two, encrypted, without an account or a cloud copy. You need the
+            Depot app on your Android phone.
           </p>
         </div>
         <button className="btn-primary" onClick={onStart} disabled={busy}>
           {busy ? 'Starting…' : 'Show pairing code'}
         </button>
+        {onKeepCurrent && !busy && (
+          <button className="wnav-action" onClick={onKeepCurrent}>
+            Keep the phone I have
+          </button>
+        )}
       </div>
     )
   }
@@ -58,11 +65,11 @@ export function PairPanel({ qr, sas, busy, issuedAt, onStart }: Props) {
       </div>
 
       <div className="pairhead">
-        <div className="pairttl">{expired ? 'This code has expired' : 'Scan with your Depot'}</div>
+        <div className="pairttl">{expired ? 'This code has expired' : 'Scan this with your phone'}</div>
         <p className="pairsub">
           {expired
             ? 'A pairing code is single-use and lives for two minutes. Start again for a fresh one.'
-            : 'Open Depot on your phone and point it here. The code expires in two minutes.'}
+            : 'Open Depot on your phone, tap Link a device, and point the camera here. The code lasts two minutes.'}
         </p>
       </div>
 

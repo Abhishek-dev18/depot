@@ -11,15 +11,25 @@ export interface Pairing {
 
 const KEY = 'client:pairings'
 
+/** Newest first: the page connects to the first of these. */
 export async function listPairings(): Promise<Pairing[]> {
-  return (await idbGet<Pairing[]>(KEY)) ?? []
+  return ((await idbGet<Pairing[]>(KEY)) ?? []).sort((a, b) => b.pairedAt - a.pairedAt)
 }
 
+/**
+ * Replaces whatever was paired before.
+ *
+ * A browser works with one phone at a time. Adding to a list whose first
+ * entry was the one used meant that pairing a new phone, or the same one
+ * after a reinstall, succeeded and then went on waiting for the old one.
+ *
+ * Renewing the credential of the phone in use comes through here too, and
+ * must not undo a pairing made in another tab meanwhile.
+ */
 export async function savePairing(pairing: Pairing): Promise<void> {
-  const pairings = await listPairings()
-  const next = pairings.filter((p) => p.depotId !== pairing.depotId)
-  next.push(pairing)
-  await idbSet(KEY, next)
+  const [current] = await listPairings()
+  if (current && current.depotId !== pairing.depotId && current.pairedAt > pairing.pairedAt) return
+  await idbSet(KEY, [pairing])
 }
 
 export async function getPairing(depotId: string): Promise<Pairing | undefined> {

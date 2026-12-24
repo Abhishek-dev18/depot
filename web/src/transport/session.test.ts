@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { clearChunkCache, putChunks, resetChunkCacheForTests } from '../storage/chunkCache'
+import { cachedChunks, clearChunkCache, putChunks, resetChunkCacheForTests } from '../storage/chunkCache'
 import { Direction, encodeChunkFrame, encodeCtlFrame } from './frame'
 import { buildManifest } from './manifest'
 import { cdcParamsForAvg } from './chunkSize'
@@ -14,7 +14,7 @@ import {
   type SessionKeys,
   type WritableTarget,
 } from './transferSession'
-import { PauseSwitch } from './pause'
+import { Cancelled, PauseSwitch } from './pause'
 import type { DataChannels } from './webrtc'
 
 /**
@@ -850,6 +850,50 @@ describe('pausing (protocol.md §5.8)', () => {
     expect(sent).toBe(2)
     pause.set(false)
     expect(await done).toBe('up.bin')
+    session.close()
+    stop()
+  }, 20_000)
+})
+
+describe('cancelling (protocol.md §5.8)', () => {
+  it('ends a download, keeps none of it, and leaves the session working', async () => {
+    const slow = new Dawdles()
+    slow.delayMs = 5
+    const file = fileOf('film.mp4', 3_000_000, 41)
+    const { session, stop } = await connect(singleFileSource(() => file), { depotData: () => slow })
+    expect(session.canCancel).toBe(true)
+    const [entry] = await session.list('')
+    const control = new PauseSwitch()
+    let seen = 0
+    await expect(
+      session.fetch(entry.handle, (e) => {
+        if (e.type === 'chunk-received' && ++seen === 3) control.cancel()
+      }, control),
+    ).rejects.toBeInstanceOf(Cancelled)
+    const { chunks } = await buildManifest(1, file.name, file.bytes, cdcParamsForAvg(64 * 1024, 64 * 1024))
+    expect((await cachedChunks(chunks.map((c) => c.hash))).size).toBe(0)
+    slow.delayMs = 0
+    expect((await session.fetch(entry.handle)).size).toBe(file.bytes.length)
+    session.close()
+    stop()
+  }, 20_000)
+
+  it('ends a paused upload, which stores nothing, and the next one goes through', async () => {
+    const inbox = memoryInbox()
+    const { session, stop } = await connect(singleFileSource(() => null, inbox))
+    const [target] = await session.list('')
+    const control = new PauseSwitch()
+    let sent = 0
+    const done = session.send(target.handle, fileOf('up.bin', 3_000_000, 42), (e) => {
+      if (e.type === 'chunk-sent' && ++sent === 2) {
+        control.set(true)
+        setTimeout(() => control.cancel(), 100)
+      }
+    }, control)
+    await expect(done).rejects.toBeInstanceOf(Cancelled)
+    expect(sent).toBe(2)
+    expect(inbox.files.size).toBe(0)
+    expect(await session.send(target.handle, fileOf('next.bin', 500_000, 43))).toBe('next.bin')
     session.close()
     stop()
   }, 20_000)

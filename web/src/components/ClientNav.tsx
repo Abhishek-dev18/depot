@@ -40,7 +40,7 @@ export function ClientNav({ badge, actions, onSettings }: Props) {
       >
         {theme === 'light' ? <SunIcon /> : theme === 'dark' ? <MoonIcon /> : <AutoThemeIcon />}
       </button>
-      <button className="wnav-action wnav-icon" onClick={onSettings} title="Connection settings">
+      <button className="wnav-action wnav-icon" onClick={onSettings} title="Settings" aria-label="Open settings">
         ⚙
       </button>
     </div>

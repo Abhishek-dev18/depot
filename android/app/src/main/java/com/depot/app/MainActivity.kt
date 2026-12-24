@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
+import com.depot.app.service.ArrivalNotice
 import com.depot.app.service.DepotService
 import com.depot.app.service.ReceivedFile
 import com.depot.app.ui.DepotApp
@@ -68,6 +69,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         DepotService.resume(this)
+        ArrivalNotice.seen(this)
     }
 
     /**
