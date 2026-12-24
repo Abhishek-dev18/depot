@@ -14,7 +14,7 @@ import androidx.compose.ui.graphics.Color
  * Dark is the spec and the default. Light keeps the same structure and
  * accent with each colour re-chosen for contrast on a light screen rather
  * than inverted: amber *text* darkens to stay legible, while amber *fills*
- * keep the bright brand amber under dark text.
+ * stay bright, a shade deeper than in dark, under dark text.
  */
 class DepotPalette(
     val isDark: Boolean,
@@ -74,35 +74,39 @@ val DarkPalette = DepotPalette(
     scrim = Color(0x9E000000),
 )
 
-/** Text tokens all clear WCAG AA on white: ink3 4.8, amber 4.9, green 4.8, red 5.3. */
+/**
+ * Warm cream: bright cards on a slightly deeper page. Text tokens all clear
+ * WCAG AA on both: on the page, the harder of the two, ink3 is 5.2, amber
+ * 5.0, green 5.4, red 5.6, blue 5.8.
+ */
 val LightPalette = DepotPalette(
     isDark = false,
-    bg = Color(0xFFF3F1ED),
-    bg2 = Color(0xFFF8F7F4),
-    surface = Color(0xFFFFFFFF),
-    surface2 = Color(0xFFEEEBE5),
-    line = Color(0xFFDFDBD3),
-    line2 = Color(0xFFCBC6BC),
-    ink = Color(0xFF16181D),
-    ink2 = Color(0xFF4A5160),
-    ink3 = Color(0xFF6B7282),
-    amber = Color(0xFFA86000),
-    amberFill = Color(0xFFFFB020),
-    amberDim = Color(0xFFD9A54A),
+    bg = Color(0xFFF7EFE2),
+    bg2 = Color(0xFFFDF8EF),
+    surface = Color(0xFFFFFDF8),
+    surface2 = Color(0xFFF2E5D0),
+    line = Color(0xFFEADCC5),
+    line2 = Color(0xFFD6C3A4),
+    ink = Color(0xFF261C10),
+    ink2 = Color(0xFF554634),
+    ink3 = Color(0xFF73614B),
+    amber = Color(0xFFA84A08),
+    amberFill = Color(0xFFF08A24),
+    amberDim = Color(0xFFE2A766),
     onAmber = Color(0xFF1A1203),
-    amberBg = Color(0x29FFB020),
-    amberBgFaint = Color(0x14FFB020),
-    green = Color(0xFF12825A),
-    greenBg = Color(0x1A12825A),
-    greenGlow = Color(0x2912825A),
-    greenLine = Color(0x4D12825A),
-    red = Color(0xFFC8323A),
-    redBg = Color(0x14C8323A),
-    redLine = Color(0x4DC8323A),
-    blue = Color(0xFF2563D0),
+    amberBg = Color(0x29F08A24),
+    amberBgFaint = Color(0x14F08A24),
+    green = Color(0xFF2C6E3F),
+    greenBg = Color(0x1C2C6E3F),
+    greenGlow = Color(0x292C6E3F),
+    greenLine = Color(0x4D2C6E3F),
+    red = Color(0xFFB3282F),
+    redBg = Color(0x14B3282F),
+    redLine = Color(0x4DB3282F),
+    blue = Color(0xFF2558B8),
     // A camera viewfinder stays dark whatever the theme.
     scanBg = Color(0xFF07080A),
-    scrim = Color(0x7316181D),
+    scrim = Color(0x73261C10),
 )
 
 /**

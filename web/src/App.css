@@ -838,6 +838,7 @@ code {
 .wnav {
   height: 56px;
   flex: 0 0 56px;
+  background: var(--chrome);
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
@@ -964,6 +965,7 @@ code {
   flex-direction: column;
   align-items: center;
   gap: 6px;
+  background: var(--chrome);
   border-right: 1px solid var(--line);
   padding: 18px 0;
 }
@@ -1068,6 +1070,8 @@ code {
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   overflow: hidden;
+  background: var(--card);
+  box-shadow: var(--card-shadow);
 }
 
 .fh {
@@ -1138,7 +1142,7 @@ code {
 }
 
 .fh {
-  background: var(--surface);
+  background: var(--head);
   font-family: var(--mono);
   font-size: 11px;
   letter-spacing: 0.13em;
@@ -1154,8 +1158,12 @@ code {
   font-family: var(--sans);
   text-align: left;
 }
+/* The whole row lights up, so its button must not paint a patch of its own. */
+.fr-open:hover:not(:disabled) {
+  background: none;
+}
 .fr:has(.fr-open:hover:not(:disabled)) {
-  background: var(--surface);
+  background: var(--head);
 }
 .fr-busy {
   background: var(--surface2);
@@ -1288,6 +1296,7 @@ code {
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   overflow: hidden;
+  background: var(--card);
 }
 .vp {
   display: flex;
@@ -1385,6 +1394,8 @@ code {
 }
 .ftable.fgrid {
   border: 0;
+  background: none;
+  box-shadow: none;
   border-radius: 0;
   overflow: visible;
 }
@@ -1405,6 +1416,8 @@ code {
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   overflow: hidden;
+  background: var(--card);
+  box-shadow: var(--card-shadow);
 }
 .fgrid .fr-open {
   display: flex;

@@ -15,6 +15,15 @@
   --bg2: #131519;
   --surface: #181b21;
   --surface2: #1f232b;
+  /*
+   * Where the file list, its heading and the bars around the page sit. On
+   * a dark page a line is enough to tell them apart; on a light one they
+   * need a shade of their own, or everything is the same sheet of paper.
+   */
+  --card: transparent;
+  --head: var(--surface);
+  --chrome: transparent;
+  --card-shadow: none;
   --line: #2a2f39;
   --line2: #373d4a;
   --ink: #eceef2;
@@ -75,37 +84,42 @@
  * blue 5.6 — text tokens all clear WCAG AA.
  */
 :root[data-theme='light'] {
-  --bg: #f3f1ed;
-  --bg2: #f8f7f4;
-  --surface: #ffffff;
-  --surface2: #eeebe5;
-  --line: #dfdbd3;
-  --line2: #cbc6bc;
-  --ink: #16181d;
-  --ink2: #4a5160;
-  --ink3: #6b7282;
-  --amber: #a86000;
-  --amber-dim: #d9a54a;
-  --amber-bg: rgba(255, 176, 32, 0.16);
-  --amber-bg-faint: rgba(255, 176, 32, 0.08);
+  /* Warm cream: bright cards on a slightly deeper page, like paper on a desk. */
+  --bg: #f7efe2;
+  --bg2: #fdf8ef;
+  --surface: #fffdf8;
+  --surface2: #f2e5d0;
+  --card: var(--surface);
+  --head: #fbf4e8;
+  --chrome: var(--bg2);
+  --line: #eadcc5;
+  --line2: #d6c3a4;
+  --ink: #261c10;
+  --ink2: #554634;
+  --ink3: #73614b;
+  --amber: #a84a08;
+  --amber-dim: #e2a766;
+  --amber-bg: rgba(240, 138, 36, 0.16);
+  --amber-bg-faint: rgba(240, 138, 36, 0.08);
   --amber-on: #1a1203;
-  --amber-fill: #ffb020;
-  --green-line: rgba(18, 130, 90, 0.3);
-  --red-line: rgba(200, 50, 58, 0.3);
-  --green: #12825a;
-  --green-bg: rgba(18, 130, 90, 0.1);
+  --amber-fill: #f08a24;
+  --green-line: rgba(44, 110, 63, 0.3);
+  --red-line: rgba(179, 40, 47, 0.3);
+  --green: #2c6e3f;
+  --green-bg: rgba(44, 110, 63, 0.11);
   --green-fill: #3fcf8e;
   --green-on: #062617;
-  --red: #c8323a;
-  --red-bg: rgba(200, 50, 58, 0.08);
-  --blue: #2563d0;
-  --blue-line: rgba(37, 99, 208, 0.3);
-  --blue-bg: rgba(37, 99, 208, 0.08);
-  --scrim: rgba(22, 24, 29, 0.45);
-  --scrim-strong: rgba(22, 24, 29, 0.62);
+  --red: #b3282f;
+  --red-bg: rgba(179, 40, 47, 0.08);
+  --blue: #2558b8;
+  --blue-line: rgba(37, 88, 184, 0.3);
+  --blue-bg: rgba(37, 88, 184, 0.08);
+  --scrim: rgba(38, 28, 16, 0.45);
+  --scrim-strong: rgba(38, 28, 16, 0.62);
 
-  --shadow-sm: rgba(22, 24, 29, 0.08) 0 1px 2px, rgba(22, 24, 29, 0.05) 0 1px 1px;
-  --shadow: rgba(22, 24, 29, 0.14) 0 12px 34px -8px, rgba(22, 24, 29, 0.08) 0 4px 10px -4px;
+  --shadow-sm: rgba(70, 48, 18, 0.1) 0 1px 2px, rgba(70, 48, 18, 0.06) 0 1px 1px;
+  --shadow: rgba(70, 48, 18, 0.18) 0 12px 34px -8px, rgba(70, 48, 18, 0.1) 0 4px 10px -4px;
+  --card-shadow: var(--shadow-sm);
 
   color-scheme: light;
 }
