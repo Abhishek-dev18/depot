@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { formatBytes } from '../format'
 import type { HeldFile } from '../heldFiles'
-import { TEXT_PREVIEW_LIMIT, describePreview, retype } from '../preview'
+import { peek, readText } from '../peek'
+import { describePreview, retype } from '../preview'
 
 interface Props {
   file: HeldFile
@@ -25,7 +26,9 @@ export function PreviewOverlay({ file, onClose, onRefetch }: Props) {
   // from a preview that never opened, and it is what "the preview does
   // not show" looks like from the outside whatever the real cause was.
   const [failed, setFailed] = useState<string | null>(null)
-  const [text, setText] = useState<string | null>(null)
+  const [text, setText] = useState<{ text: string; cut: boolean; label?: string } | null>(null)
+  /** Looked inside a file with no element of its own, and found nothing to show. */
+  const [opaque, setOpaque] = useState(false)
   const [unreadable, setUnreadable] = useState(false)
   const closeRef = useRef<HTMLButtonElement>(null)
 
@@ -71,9 +74,7 @@ export function PreviewOverlay({ file, onClose, onRefetch }: Props) {
     }
   }, [file.blob, needsUrl, preview.mime])
 
-  // Whether it is worth reading at all is a fact about the file, so it is
-  // worked out while rendering rather than discovered by an effect.
-  const tooLarge = preview.kind === 'text' && file.size > TEXT_PREVIEW_LIMIT
+  const lookInside = preview.kind === 'none' && !preview.undecodable
 
   // The browser's own answer about the container, asked before trying.
   // '' means "maybe" — it will not commit until it sees the codecs — so
@@ -84,20 +85,24 @@ export function PreviewOverlay({ file, onClose, onRefetch }: Props) {
       : 'n/a'
 
   useEffect(() => {
-    if (preview.kind !== 'text' || tooLarge) return
+    if (preview.kind !== 'text' && !lookInside) return
     let cancelled = false
-    void file.blob.text().then(
+    void (lookInside ? peek(file.blob, file.name) : readText(file.blob)).then(
       (body) => {
-        if (!cancelled) setText(body)
+        if (cancelled) return
+        if (body) setText(body)
+        else setOpaque(true)
       },
       () => {
-        if (!cancelled) setUnreadable(true)
+        if (cancelled) return
+        if (lookInside) setOpaque(true)
+        else setUnreadable(true)
       },
     )
     return () => {
       cancelled = true
     }
-  }, [file.blob, preview.kind, tooLarge])
+  }, [file.blob, file.name, preview.kind, lookInside])
 
   // Escape closes, and focus starts on the close button, so the overlay
   // can be dismissed without reaching for the mouse.
@@ -143,7 +148,7 @@ export function PreviewOverlay({ file, onClose, onRefetch }: Props) {
           </button>
         </div>
 
-        <div className={`pv-body pv-body-${preview.kind}`}>
+        <div className={`pv-body pv-body-${text ? 'text' : preview.kind}`}>
           {failed !== null && (
             <div className="pv-none">
               <b>This browser could not open it.</b>
@@ -192,29 +197,31 @@ export function PreviewOverlay({ file, onClose, onRefetch }: Props) {
               breaks the browser's PDF viewer completely. */}
           {preview.kind === 'pdf' && url && <iframe className="pv-frame" src={url} title={file.name} />}
 
-          {preview.kind === 'text' && tooLarge && (
-            <div className="pv-none">
-              <b>Too large to show here.</b>
-              <span>{formatBytes(file.size)} of text. Save it and open it in an editor.</span>
-            </div>
-          )}
-
-          {preview.kind === 'text' && !tooLarge && unreadable && (
+          {preview.kind === 'text' && unreadable && (
             <div className="pv-none">
               <b>Not readable as text.</b>
               <span>The name says text but the bytes disagree. Save it to look properly.</span>
             </div>
           )}
 
-          {preview.kind === 'text' && !tooLarge && !unreadable && text !== null && (
-            <pre className="pv-text">{text}</pre>
+          {text !== null && (
+            <div className="pv-read">
+              {(text.label || text.cut) && (
+                <p className="pv-label">
+                  {[text.label, text.cut && 'only the beginning is shown, download it for the rest']
+                    .filter(Boolean)
+                    .join(' · ')}
+                </p>
+              )}
+              <pre className="pv-text">{text.text}</pre>
+            </div>
           )}
 
-          {preview.kind === 'text' && !tooLarge && !unreadable && text === null && (
+          {(preview.kind === 'text' || lookInside) && !unreadable && !opaque && text === null && (
             <div className="pv-none">Reading…</div>
           )}
 
-          {preview.kind === 'none' && failed === null && (
+          {preview.kind === 'none' && (opaque || preview.undecodable) && failed === null && (
             <div className="pv-none">
               <b>
                 {preview.undecodable

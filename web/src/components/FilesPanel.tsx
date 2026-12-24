@@ -4,10 +4,11 @@ import type { DirEntry } from '../transport/transferSession'
 import { formatBytes, formatDay, formatRate, nowMs } from '../format'
 import { isBig, markReceived, nextToReceive, useAutoReceive, wasReceived } from '../autoReceive'
 import { heldFor, keyFor, type HeldFile } from '../heldFiles'
-import { describePreview, previewBlockedReason } from '../preview'
+import { previewBlockedReason } from '../preview'
 import { CACHE_CLEARED_EVENT, clearAllCached, deleteCachedFile, listCachedFiles, putCachedFile } from '../storage/fileCache'
 import { Dialog } from './Dialog'
 import { PreviewOverlay } from './PreviewOverlay'
+import { Thumb } from './Thumb'
 import { TransferCard, type TransferState } from './TransferCard'
 import { PauseSwitch } from '../transport/pause'
 import { limitedBy, SpeedWindow, type TransferTiming } from '../transport/speed'
@@ -38,6 +39,18 @@ function saveToDisk(file: HeldFile): void {
   link.href = file.url
   link.download = file.name
   link.click()
+}
+
+/** List or grid, as last chosen. */
+const VIEW_KEY = 'depot:view'
+type View = 'list' | 'grid'
+
+function readView(): View {
+  try {
+    return localStorage.getItem(VIEW_KEY) === 'grid' ? 'grid' : 'list'
+  } catch {
+    return 'list'
+  }
 }
 
 interface Props {
@@ -109,6 +122,8 @@ function describeTiming(t: TransferTiming): string {
  * to construct.
  */
 export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRate }: Props) {
+  const [section, setSection] = useState<'receive' | 'send'>('receive')
+  const [view, setView] = useState<View>(readView)
   const [roots, setRoots] = useState<DirEntry[]>([])
   const [trail, setTrail] = useState<DirEntry[]>([])
   const [entries, setEntries] = useState<DirEntry[]>([])
@@ -381,8 +396,8 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   const sending = outbox.some((o) => o.state === 'waiting' || o.state === 'sending')
 
   /** Why this file cannot be drawn, or null. Size is known from the listing. */
-  const blockedReason = (file: { name: string; size?: number; mime?: string }): string | null =>
-    previewBlockedReason(describePreview(file.name, file.mime), file.size ?? 0)
+  const blockedReason = (file: { size?: number }): string | null =>
+    previewBlockedReason(file.size ?? 0)
 
   /**
    * Does what a click asked for, bringing the file over first if it is not
@@ -528,16 +543,6 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   }
 
   /**
-   * §5.10 — the one direction that writes.
-   *
-   * Offered only where the Depot said `writable`, which is a statement
-   * of intent and not an authorisation: the Depot checks the grant again
-   * when the PUT lands, so the worst this can do is ask and be refused.
-   */
-  const uploadHere = trail.length > 0 && trail[trail.length - 1].writable === true
-  const destination = uploadHere ? trail[trail.length - 1] : undefined
-
-  /**
    * Everywhere this Depot has said it will accept a file.
    *
    * Read from the root listing rather than from wherever the user has
@@ -646,18 +651,60 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     onRate(rate)
   }, [rate, onRate])
 
+  const chooseView = (next: View) => {
+    setView(next)
+    try {
+      localStorage.setItem(VIEW_KEY, next)
+    } catch {
+      // Applies for this page even if it cannot be remembered.
+    }
+  }
+
+  /** From inside a folder that takes files, that folder is what is meant. */
+  const goSend = () => {
+    const here = destinations.find((d) => d.handle === trail[0]?.handle)
+    if (here) setSendTo(here.handle)
+    setSection('send')
+  }
+
+  const goReceive = (to: DirEntry[]) => {
+    setSection('receive')
+    void open(to)
+  }
+
   /** The phone's own inbox, where what is sent from here lands. */
   const inbox = destinations.find((d) => /\binbox\b/i.test(d.name))
+  const inInbox = inbox !== undefined && trail[0]?.handle === inbox.handle
 
   const previewFile = previewing === null ? undefined : received.find((f) => f.key === previewing)
 
   return (
     <div className="wbody">
         <nav className="side" aria-label="Depot">
+          <button
+            className={section === 'receive' && !inInbox ? 'si on' : 'si'}
+            onClick={() => goReceive([])}
+            title="Receive"
+            aria-label="Receive"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 20h14" />
+            </svg>
+          </button>
+          <button
+            className={section === 'send' ? 'si on' : 'si'}
+            onClick={goSend}
+            title="Send"
+            aria-label="Send"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 20h14" />
+            </svg>
+          </button>
           {inbox && (
             <button
-              className={trail[0]?.handle === inbox.handle ? 'si on' : 'si'}
-              onClick={() => void open([inbox])}
+              className={section === 'receive' && inInbox ? 'si on' : 'si'}
+              onClick={() => goReceive([inbox])}
               title={inbox.name}
               aria-label={inbox.name}
             >
@@ -677,243 +724,257 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
         </nav>
 
         <div className="main">
-          <div className="crumb">
-            <button className="crumb-link" onClick={() => void open([])}>
-              {depotLabel.toUpperCase()}
-            </button>
-            {trail.map((entry, i) => (
-              <span key={entry.handle}>
-                {' / '}
-                {i === trail.length - 1 ? (
-                  <b>{entry.name}</b>
-                ) : (
-                  <button className="crumb-link" onClick={() => void open(trail.slice(0, i + 1))}>
-                    {entry.name}
+          <div className="topbar">
+            {/* In words as well as in the panel: an icon alone does not
+                tell a newcomer that sending is possible. */}
+            <div className="tabs">
+              <button className={section === 'receive' ? 'tab on' : 'tab'} onClick={() => setSection('receive')}>
+                Receive
+              </button>
+              <button className={section === 'send' ? 'tab on' : 'tab'} onClick={goSend}>
+                Send
+              </button>
+            </div>
+            {section === 'receive' && (
+              <div className="viewpick" role="group" aria-label="View">
+                {(['list', 'grid'] as const).map((v) => (
+                  <button
+                    key={v}
+                    className={view === v ? 'vp on' : 'vp'}
+                    aria-pressed={view === v}
+                    onClick={() => chooseView(v)}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        d={
+                          v === 'list'
+                            ? 'M9 6h11M9 12h11M9 18h11M4 6h1M4 12h1M4 18h1'
+                            : 'M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z'
+                        }
+                      />
+                    </svg>
+                    {v === 'list' ? 'List' : 'Grid'}
                   </button>
-                )}
-              </span>
-            ))}
-          </div>
-
-          {uploadHere && (
-            <div className="uprow">
-              <label className={uploading ? 'upbtn busy' : 'upbtn'}>
-                <input
-                  type="file"
-                  multiple
-                  disabled={sending || uploading !== null || pending !== null}
-                  onChange={(e) => {
-                    void sendAll(e.target.files)
-                    // Cleared so the same file can be picked twice.
-                    e.target.value = ''
-                  }}
-                />
-                {uploading ? `SENDING ${uploading.name}` : `SEND A FILE TO ${destination?.name.toUpperCase()}`}
-              </label>
-              <span className="uphint">This folder accepts files. Nothing is overwritten.</span>
-            </div>
-          )}
-
-          <div className="ftable">
-            <div className="fh">
-              <div>NAME</div>
-              <div>SIZE</div>
-              <div>MODIFIED</div>
-            </div>
-            {loading && <div className="fr fr-note">Listing…</div>}
-            {!loading && entries.length === 0 && (
-              <div className="fr fr-note">
-                {trail.length === 0
-                  ? 'This Depot is not sharing anything yet. Choose a file on the phone.'
-                  : 'Empty.'}
+                ))}
               </div>
             )}
-            {!loading &&
-              entries.map((entry) => {
-                const held = heldFor(received, entry)
-                const busy = pending === entry.handle
-                const big = isBig(entry)
-                const queued = wanted?.entry.handle === entry.handle
-                const drawable =
-                  entry.kind === 'file' &&
-                  blockedReason(entry) === null &&
-                  describePreview(entry.name, entry.mime).kind !== 'none'
-                return (
-                  <div key={entry.handle} className={busy ? 'fr fr-busy' : 'fr'}>
-                    <button
-                      className="fr-open"
-                      onClick={() =>
-                        entry.kind === 'dir' ? void open([...trail, entry]) : openFile(entry)
-                      }
-                      title={
-                        entry.kind === 'dir'
-                          ? undefined
-                          : held
-                            ? 'Already in this browser — opens without asking the Depot again'
-                            : 'Fetch it and open it'
-                      }
-                    >
-                      <span className="n">
-                        <i aria-hidden="true">{entry.kind === 'dir' ? '▤' : '▣'}</i>
-                        <span className="fn">{entry.name}</span>
-                      </span>
-                      <span className="sz">{entry.kind === 'dir' ? '—' : formatBytes(entry.size ?? 0)}</span>
-                      <span className="dt">{formatDay(entry.modifiedAt)}</span>
-                    </button>
-                    <div className="fr-act">
-                      {entry.kind === 'dir' ? null : held ? (
-                        <>
-                          {drawable && (
-                            <button className="received-act" onClick={() => openFile(entry)}>
-                              PREVIEW
-                            </button>
-                          )}
-                          <a
-                            className="received-act download held"
-                            href={held.url}
-                            download={held.name}
-                            title="Already in this browser — saves it to this computer"
-                          >
-                            DOWNLOAD
-                          </a>
-                        </>
-                      ) : (
-                        <button
-                          className="fr-fetch"
-                          onClick={() => ask(entry, big ? 'download' : 'keep')}
-                          disabled={busy || queued}
-                          title={big ? 'Bring it over and save it to this computer' : 'Bring it over without opening it'}
-                        >
-                          {busy ? 'RECEIVING' : queued ? 'NEXT' : big ? 'DOWNLOAD' : 'FETCH'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
           </div>
 
-          {/*
-            protocol.md §5.10, made a first-class action rather than
-            something found by browsing.
-            
-            Sending used to appear only once you had navigated into a
-            folder the Depot had marked writable, which meant the
-            feature existed and could not be found. The phone's half of
-            this is one button on its home screen; so is this.
-          */}
-          <div className="sendbox">
-            <div className="sl">SEND TO DEPOT</div>
-            {destinations.length === 0 ? (
-              <p className="sendnote">
-                This Depot is not accepting files. On the phone: <b>Shared folders</b>, pick a
-                folder, then turn on <b>Accept files into this folder</b>. Granting a folder to
-                read from is deliberately not the same question.
-              </p>
-            ) : (
-              <>
-                <div className="sendrow">
-                  <label className={uploading ? 'upbtn busy' : 'upbtn'}>
-                    <input
-                      type="file"
-                      multiple
-                      disabled={sending || uploading !== null || pending !== null}
-                      onChange={(e) => {
-                        void sendAll(e.target.files)
-                        e.target.value = ''
-                      }}
-                    />
-                    {uploading ? `SENDING ${uploading.name}` : 'CHOOSE FILES TO SEND'}
-                  </label>
-                  {destinations.length === 1 ? (
-                    <span className="uphint">
-                      Into <b>{sendTarget?.name}</b>. Nothing is ever overwritten.
-                    </span>
-                  ) : (
-                    <label className="sendpick">
-                      INTO{' '}
-                      <select
-                        value={sendTarget?.handle ?? ''}
-                        onChange={(e) => setSendTo(e.target.value)}
-                      >
-                        {destinations.map((d) => (
-                          <option key={d.handle} value={d.handle}>
-                            {d.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                </div>
-                {outbox.length > 0 && (
-                  <div className="outbox">
-                    {outbox.map((o) => (
-                      <div key={o.id} className={`out-row out-${o.state}`}>
-                        <span className="out-name" title={o.name}>
-                          {o.name}
-                        </span>
-                        <span className="out-size">{formatBytes(o.size)}</span>
-                        <span className="out-state">
-                          {o.state === 'waiting' && `WAITING · ${o.to.toUpperCase()}`}
-                          {o.state === 'sending' && `SENDING → ${o.to.toUpperCase()}`}
-                          {o.state === 'sent' &&
-                            (o.storedAs && o.storedAs !== o.name
-                              ? `SENT AS ${o.storedAs} · THAT NAME WAS TAKEN`
-                              : `SENT · IN ${o.to.toUpperCase()}`)}
-                          {o.state === 'failed' && (o.error ?? 'FAILED')}
-                        </span>
+          {section === 'receive' ? (
+            <>
+              <div className="crumb">
+                <button className="crumb-link" onClick={() => void open([])}>
+                  {depotLabel.toUpperCase()}
+                </button>
+                {trail.map((entry, i) => (
+                  <span key={entry.handle}>
+                    {' / '}
+                    {i === trail.length - 1 ? (
+                      <b>{entry.name}</b>
+                    ) : (
+                      <button className="crumb-link" onClick={() => void open(trail.slice(0, i + 1))}>
+                        {entry.name}
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+
+              <div className={view === 'grid' ? 'ftable fgrid' : 'ftable'}>
+                {view === 'list' && (
+                  <div className="fh">
+                    <div>NAME</div>
+                    <div>SIZE</div>
+                    <div>MODIFIED</div>
+                  </div>
+                )}
+                {loading && <div className="fr fr-note">Listing…</div>}
+                {!loading && entries.length === 0 && (
+                  <div className="fr fr-note">
+                    {trail.length === 0
+                      ? 'This Depot is not sharing anything yet. Choose a file on the phone.'
+                      : 'Empty.'}
+                  </div>
+                )}
+                {!loading &&
+                  entries.map((entry) => {
+                    const held = heldFor(received, entry)
+                    const busy = pending === entry.handle
+                    const big = isBig(entry)
+                    const queued = wanted?.entry.handle === entry.handle
+                    const folder = entry.kind === 'dir'
+                    return (
+                      <div key={entry.handle} className={busy ? 'fr fr-busy' : 'fr'}>
+                        <button
+                          className="fr-open"
+                          onClick={() => (folder ? void open([...trail, entry]) : openFile(entry))}
+                          title={
+                            folder
+                              ? undefined
+                              : held
+                                ? 'Already in this browser — opens without asking the Depot again'
+                                : 'Fetch it and open it'
+                          }
+                        >
+                          <span className="n">
+                            <Thumb name={entry.name} held={held} folder={folder} />
+                            <span className="fn" title={entry.name}>
+                              {entry.name}
+                            </span>
+                          </span>
+                          <span className="sz">
+                            {folder ? (view === 'grid' ? 'Folder' : '—') : formatBytes(entry.size ?? 0)}
+                          </span>
+                          <span className="dt">{formatDay(entry.modifiedAt)}</span>
+                        </button>
+                        <div className="fr-act">
+                          {folder ? null : held ? (
+                            <>
+                              {blockedReason(entry) === null && (
+                                <button className="received-act act-preview" onClick={() => openFile(entry)}>
+                                  PREVIEW
+                                </button>
+                              )}
+                              <a
+                                className="received-act download held"
+                                href={held.url}
+                                download={held.name}
+                                title="Already in this browser — saves it to this computer"
+                              >
+                                DOWNLOAD
+                              </a>
+                            </>
+                          ) : (
+                            <button
+                              className="fr-fetch"
+                              onClick={() => ask(entry, big ? 'download' : 'keep')}
+                              disabled={busy || queued}
+                              title={
+                                big ? 'Bring it over and save it to this computer' : 'Bring it over without opening it'
+                              }
+                            >
+                              {busy ? 'RECEIVING' : queued ? 'NEXT' : big ? 'DOWNLOAD' : 'FETCH'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+              </div>
+
+              {received.length > 0 && (
+                <div className="received">
+                  <div className="sl received-head">
+                    <span>RECEIVED · VERIFIED</span>
+                    <button
+                      className="received-clear"
+                      title="Forget every file held in this browser. The phone keeps its copies."
+                      onClick={clearReceived}
+                    >
+                      CLEAR ALL
+                    </button>
+                  </div>
+                  <div className={view === 'grid' ? 'received-list fgrid' : 'received-list'}>
+                    {received.map((file) => (
+                      <div key={file.key} className="received-row">
+                        <button className="received-name" title={file.name} onClick={() => previewHeld(file)}>
+                          <Thumb name={file.name} held={file} />
+                          <span className="fn">{file.name}</span>
+                        </button>
+                        <span className="received-size">{formatBytes(file.size)}</span>
+                        {blockedReason(file) === null && (
+                          <button className="received-act act-preview" onClick={() => previewHeld(file)}>
+                            PREVIEW
+                          </button>
+                        )}
+                        {/*
+                          The only thing here that writes to the machine.
+                          Everything above this line happens in the browser.
+                        */}
+                        <a className="received-act download" href={file.url} download={file.name}>
+                          DOWNLOAD
+                        </a>
+                        <button
+                          className="received-remove"
+                          title={`Forget ${file.name} in this browser`}
+                          aria-label={`Remove ${file.name}`}
+                          onClick={() => removeReceived(file.key)}
+                        >
+                          ✕
+                        </button>
                       </div>
                     ))}
                   </div>
-                )}
-              </>
-            )}
-          </div>
-
-          {received.length > 0 && (
-            <div className="received">
-              <div className="sl received-head">
-                <span>RECEIVED · VERIFIED</span>
-                <button
-                  className="received-clear"
-                  title="Forget every file held in this browser. The phone keeps its copies."
-                  onClick={clearReceived}
-                >
-                  CLEAR ALL
-                </button>
-              </div>
-              {received.map((file) => {
-                const drawable =
-                  blockedReason(file) === null && describePreview(file.name, file.mime).kind !== 'none'
-                return (
-                  <div key={file.key} className="received-row">
-                    <span className="received-name" title={file.name}>
-                      {file.name}
-                    </span>
-                    <span className="received-size">{formatBytes(file.size)}</span>
-                    {drawable && (
-                      <button className="received-act" onClick={() => previewHeld(file)}>
-                        PREVIEW
-                      </button>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="sendbox">
+              <div className="sl">SEND TO DEPOT</div>
+              {destinations.length === 0 ? (
+                <p className="sendnote">
+                  This Depot is not accepting files. On the phone: <b>Shared folders</b>, pick a
+                  folder, then turn on <b>Accept files into this folder</b>. Granting a folder to
+                  read from is deliberately not the same question.
+                </p>
+              ) : (
+                <>
+                  <div className="sendrow">
+                    <label className={uploading ? 'upbtn busy' : 'upbtn'}>
+                      <input
+                        type="file"
+                        multiple
+                        disabled={sending || uploading !== null || pending !== null}
+                        onChange={(e) => {
+                          void sendAll(e.target.files)
+                          e.target.value = ''
+                        }}
+                      />
+                      {uploading ? `SENDING ${uploading.name}` : 'CHOOSE FILES TO SEND'}
+                    </label>
+                    {destinations.length === 1 ? (
+                      <span className="uphint">
+                        Into <b>{sendTarget?.name}</b>. Nothing is ever overwritten.
+                      </span>
+                    ) : (
+                      <label className="sendpick">
+                        INTO{' '}
+                        <select
+                          value={sendTarget?.handle ?? ''}
+                          onChange={(e) => setSendTo(e.target.value)}
+                        >
+                          {destinations.map((d) => (
+                            <option key={d.handle} value={d.handle}>
+                              {d.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
                     )}
-                    {/*
-                      The only thing here that writes to the machine.
-                      Everything above this line happens in the browser.
-                    */}
-                    <a className="received-act download" href={file.url} download={file.name}>
-                      DOWNLOAD
-                    </a>
-                    <button
-                      className="received-remove"
-                      title={`Forget ${file.name} in this browser`}
-                      aria-label={`Remove ${file.name}`}
-                      onClick={() => removeReceived(file.key)}
-                    >
-                      ✕
-                    </button>
                   </div>
-                )
-              })}
+                  {outbox.length > 0 && (
+                    <div className="outbox">
+                      {outbox.map((o) => (
+                        <div key={o.id} className={`out-row out-${o.state}`}>
+                          <span className="out-name" title={o.name}>
+                            {o.name}
+                          </span>
+                          <span className="out-size">{formatBytes(o.size)}</span>
+                          <span className="out-state">
+                            {o.state === 'waiting' && `WAITING · ${o.to.toUpperCase()}`}
+                            {o.state === 'sending' && `SENDING → ${o.to.toUpperCase()}`}
+                            {o.state === 'sent' &&
+                              (o.storedAs && o.storedAs !== o.name
+                                ? `SENT AS ${o.storedAs} · THAT NAME WAS TAKEN`
+                                : `SENT · IN ${o.to.toUpperCase()}`)}
+                            {o.state === 'failed' && (o.error ?? 'FAILED')}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>

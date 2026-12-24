@@ -34,8 +34,9 @@
  * here would have bought no safety and shipped a preview that never
  * showed a PDF. scripts/e2e.mjs re-runs those three cases.
  *
- * Anything not on the list below is not previewed. "Show it and see" is
- * how this goes wrong.
+ * Anything not on the list below is not rendered. "Show it and see" is
+ * how this goes wrong. What peek.ts can read out of such a file is
+ * printed as characters, which is a different thing.
  */
 
 export type PreviewKind = 'image' | 'pdf' | 'video' | 'audio' | 'text' | 'none'
@@ -99,12 +100,6 @@ const TEXT = new Set([
 ])
 
 /**
- * Past this, a preview stops being a glance and becomes a way to freeze
- * the tab. Text is the worst of them: every byte becomes a DOM character.
- */
-export const TEXT_PREVIEW_LIMIT = 2_000_000
-
-/**
  * The general ceiling on previewing.
  *
  * An image is decoded whole before anything is drawn — a 50-megapixel
@@ -124,14 +119,10 @@ export const MAX_PREVIEW_SIZE = 50_000_000
  *
  * Separate from describePreview because size is not a property of the
  * format: the same photograph is previewable at 2 MB and not at 200 MB,
- * and the UI needs to know before it offers the action, not after.
+ * and the UI needs to know before it offers the action, not after. Text
+ * has no limit of its own: a long file is shown from its start.
  */
-export function previewBlockedReason(preview: Preview, size: number): string | null {
-  if (preview.kind === 'text' && size > TEXT_PREVIEW_LIMIT) {
-    return `This is ${formatSize(size)} of text. Anything over ${formatSize(
-      TEXT_PREVIEW_LIMIT,
-    )} can stall the page, so download it to view it.`
-  }
+export function previewBlockedReason(size: number): string | null {
   if (size > MAX_PREVIEW_SIZE) {
     return `This file is ${formatSize(size)}. Anything over ${formatSize(
       MAX_PREVIEW_SIZE,

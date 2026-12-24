@@ -21,6 +21,7 @@
  * and a real browser, which is a different kind of slow.
  */
 import { statSync, writeFileSync } from 'node:fs'
+import { zipOf } from './zip.mjs'
 import { launchChromium } from './browser.mjs'
 
 const BASE = 'http://localhost:4173'
@@ -69,6 +70,7 @@ writeFileSync('/tmp/two.txt', 'second of several\n'.repeat(80))
 writeFileSync('/tmp/upload.txt', 'sent from the browser to the phone\n'.repeat(120))
 writeFileSync('/tmp/fetchonly.txt', 'fetched without opening\n'.repeat(50))
 // Over MAX_PREVIEW_SIZE, so the preview must refuse before it starts.
+writeFileSync('/tmp/notes.zip', zipOf({ 'docs/hello.txt': 'hello from inside', 'more.txt': 'x'.repeat(5000) }))
 writeFileSync('/tmp/huge.txt', 'x'.repeat(52_000_000))
 writeFileSync('/tmp/broken.jpg', 'not an image at all, just text pretending\n'.repeat(20))
 
@@ -506,18 +508,16 @@ await client.waitForFunction(
 )
 
 // --- §5.10: the direction that writes --------------------------------
-// The Depot's Inbox is the one folder it accepts into. Everything else
-// must not even offer the control.
+// Sending is a section of its own, named in words at the top as well as
+// by an icon in the side panel.
 await client.locator('.crumb-link').first().click()
 await client.waitForSelector('.ftable', { timeout: 15000 })
-const offeredAtRoot = await client.locator('.uprow').count()
-log(`in-folder upload control at the root: ${offeredAtRoot}`,
-  offeredAtRoot === 0 ? '✓ not offered where it is not allowed' : '✗ OFFERED EVERYWHERE')
+const tabs = await client.locator('.tab').allInnerTexts()
+log('sections:', JSON.stringify(tabs), (await client.locator('.sendbox').count()) === 0 && tabs.join() === 'Receive,Send'
+  ? '✓ opens on receiving, and Send is named' : '✗')
+await client.getByRole('button', { name: 'Send', exact: true }).last().click()
+await client.waitForSelector('.sendbox', { timeout: 5000 })
 
-// --- sending without having to find the folder first -----------------
-// The control above appears only once you are standing in a folder the
-// Depot accepts into, which meant sending existed and could not be
-// found. This one is on the first screen and names where things go.
 writeFileSync('/tmp/send-a.txt', 'first of two sent up\n'.repeat(40))
 writeFileSync('/tmp/send-b.txt', 'second of two sent up\n'.repeat(55))
 
@@ -528,7 +528,7 @@ const sendPanel = await client.evaluate(() => {
     says: box?.innerText.replace(/\s+/g, ' ').slice(0, 80) ?? '',
   }
 })
-log('send panel at the root:', JSON.stringify(sendPanel),
+log('send section:', JSON.stringify(sendPanel),
   sendPanel.present && sendPanel.says.includes('Inbox')
     ? '✓ offered, and names where things land'
     : '✗ NO WAY TO SEND WITHOUT BROWSING')
@@ -557,11 +557,11 @@ const stillListed = await client.locator('.out-row').count()
 log(`outbox still shows ${stillListed} file(s) after both finished`,
   stillListed === 2 ? '✓ kept for the session' : '✗ CLEARED ITSELF')
 
-await client.locator('.fr-open').filter({ hasText: 'Inbox' }).first().click()
-await client.waitForSelector('.uprow', { timeout: 15000 })
-log('inside Inbox, the control appears ✓')
-
-await client.locator('.uprow .upbtn input').setInputFiles('/tmp/upload.txt')
+await client.screenshot({ path: '/tmp/client-send.png' })
+await client.locator('.side button[title="Inbox"]').click()
+await client.waitForFunction(() => document.querySelector('.crumb')?.textContent.includes('Inbox'))
+await client.locator('.tab', { hasText: 'Send' }).click()
+await client.locator('.sendbox .upbtn input').setInputFiles('/tmp/upload.txt')
 // By name. The send panel above has already put two files in here and
 // logged them, so waiting for "sent to Inbox" was satisfied before this
 // upload had even started — and the check below then read the folder
@@ -586,15 +586,16 @@ log('the Depot now holds:', JSON.stringify(onDepot),
 
 // Browsing must survive the upload: the listing effect used to reset
 // the breadcrumb on any re-render, which a finishing upload causes.
+await client.locator('.tab', { hasText: 'Receive' }).click()
 const afterFirst = await client.evaluate(() => ({
-  uprow: document.querySelectorAll('.uprow').length,
   crumb: document.querySelector('.crumb')?.innerText.replace(/\s+/g, ' '),
 }))
 log('still in the folder afterwards:', JSON.stringify(afterFirst),
-  afterFirst.uprow === 1 && afterFirst.crumb?.includes('Inbox') ? '✓' : '✗ THROWN BACK TO THE ROOT')
+  afterFirst.crumb?.includes('Inbox') ? '✓' : '✗ THROWN BACK TO THE ROOT')
 
 // Send it again: the Depot must not overwrite.
-await client.locator('.uprow .upbtn input').setInputFiles('/tmp/upload.txt')
+await client.locator('.tab', { hasText: 'Send' }).click()
+await client.locator('.sendbox .upbtn input').setInputFiles('/tmp/upload.txt')
 await client.waitForFunction(
   () => [...document.querySelectorAll('.log-line')].some((l) => l.textContent.includes('that name was taken')),
   null,
@@ -611,6 +612,7 @@ log('after sending the same name twice:', JSON.stringify(uploads),
     : '✗ OVERWROTE')
 
 // And the Client can read back what it just sent.
+await client.locator('.tab', { hasText: 'Receive' }).click()
 await client.waitForFunction(
   () => document.querySelectorAll('.fr:not(.fr-note)').length >= 2,
   null,
@@ -778,11 +780,52 @@ const box = await client.evaluate(() => {
   return { viewport: { w: innerWidth, h: innerHeight }, nav: r('.wnav'), side: r('.side'), main: r('.main') }
 })
 log('layout:', JSON.stringify(box))
+// As tiles, with what each file looks like. And nothing left empty at the side.
+await client.reload()
+await client.waitForSelector('.ftable', { timeout: 30000 })
+await offerOnly(['/tmp/sample.png', '/tmp/two.txt', '/tmp/sample.pdf', '/tmp/notes.zip'])
+await client.waitForFunction(() => document.querySelectorAll('.fr .held').length === 4, null, { timeout: 30000 }).catch(() => {})
+await client.locator('.fr-fetch').evaluateAll((b) => b.length).then(async (n) => {
+  for (let i = 0; i < n; i++) {
+    await client.locator('.fr-fetch').first().click()
+    await client.waitForFunction((k) => document.querySelectorAll('.fr-fetch').length < k, n - i, { timeout: 20000 })
+  }
+})
+await client.locator('.vp', { hasText: 'Grid' }).click()
+await client.waitForTimeout(600)
+const grid = await client.evaluate(() => {
+  const m = document.querySelector('.main'), t = document.querySelector('.ftable').getBoundingClientRect()
+  return {
+    tiles: document.querySelectorAll('.ftable.fgrid .fr').length,
+    picture: !!document.querySelector('.ftable .thumb canvas:not([hidden])'),
+    words: !!document.querySelector('.ftable .thumb-text'),
+    gapRight: Math.round(m.getBoundingClientRect().right - t.right),
+    gapLeft: Math.round(t.left - m.getBoundingClientRect().left),
+  }
+})
+log('grid view:', JSON.stringify(grid), grid.tiles === 5 && grid.picture && grid.words && grid.gapRight === grid.gapLeft ? '✓' : '✗')
+await client.screenshot({ path: '/tmp/client-grid.png' })
+await client.locator('.fr-open').filter({ hasText: 'notes.zip' }).click()
+await client.waitForSelector('.pv-text', { timeout: 10000 })
+const zip = (await client.locator('.pv-read').innerText()).replace(/\s+/g, ' ')
+log('a ZIP lists what is in it:', JSON.stringify(zip), /hello\.txt/.test(zip) ? '✓' : '✗')
+await client.screenshot({ path: '/tmp/client-zip.png' })
+await client.keyboard.press('Escape')
+await client.locator('.vp', { hasText: 'List' }).click()
+await client.screenshot({ path: '/tmp/client-list.png' })
+await client.locator('.vp', { hasText: 'Grid' }).click()
+await client.reload()
+await client.waitForSelector('.ftable', { timeout: 30000 })
+log('grid is remembered after a reload', (await client.locator('.ftable.fgrid').count()) === 1 ? '✓' : '✗')
+await client.locator('.vp', { hasText: 'List' }).click()
+await client.waitForFunction(() => document.querySelectorAll('.fr:not(.fr-note)').length === 5, null, { timeout: 30000 })
+
 log('side panel:', JSON.stringify(await client.locator('.side button').evaluateAll((b) => b.map((x) => x.title))))
 await client.screenshot({ path: '/tmp/client-rail.png' })
 await client.setViewportSize({ width: 390, height: 780 })
 await client.screenshot({ path: '/tmp/client-narrow.png' })
 const names = await client.locator('.fr .fn').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().width)))
+names.push(...(await client.locator('.received-name .fn').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().width)))))
 if (names.length === 0 || names.some((w) => w < 20)) throw new Error(`file names are squeezed out on a narrow screen: ${names}`)
 log('names still readable on a narrow screen ✓')
 
