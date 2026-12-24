@@ -103,7 +103,9 @@ const file = `${tmpdir()}/depot-mark.html`
 writeFileSync(file, html)
 
 const browser = await launchChromium()
-const tab = await browser.newPage({ viewport: { width: 200, height: 1400 } })
+// Dark, where the favicon draws itself in the brand amber every other copy
+// is recoloured to: what is measured is the shape, not the shade.
+const tab = await browser.newPage({ viewport: { width: 200, height: 1400 }, colorScheme: 'dark' })
 await tab.goto('file://' + file)
 await tab.waitForTimeout(300)
 

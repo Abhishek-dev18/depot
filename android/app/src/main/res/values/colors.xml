@@ -13,5 +13,5 @@
       launch does not flash the wrong colour. The same as DepotColors.Bg;
       values-night/colors.xml holds the dark one.
     -->
-    <color name="depot_window">#FFF3F1ED</color>
+    <color name="depot_window">#FFF7EFE2</color>
 </resources>

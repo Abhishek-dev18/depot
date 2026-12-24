@@ -31,8 +31,10 @@ class PaletteTest {
             "ink" to p.ink, "ink2" to p.ink2, "ink3" to p.ink3,
             "amber" to p.amber, "green" to p.green, "red" to p.red, "blue" to p.blue,
         )) {
-            val ratio = contrast(colour, p.surface)
-            assertTrue("$name is $ratio:1 on the light surface", ratio >= 4.5)
+            for ((where, under) in listOf("card" to p.surface, "page" to p.bg)) {
+                val ratio = contrast(colour, under)
+                assertTrue("$name is $ratio:1 on the light $where", ratio >= 4.5)
+            }
         }
     }
 

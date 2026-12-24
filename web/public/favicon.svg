@@ -4,8 +4,8 @@
     .depot-block { fill: #FFB020; }
     /* A light tab strip: the darker amber the light theme uses for text. */
     @media (prefers-color-scheme: light) {
-      .depot-mark { stroke: #A86000; }
-      .depot-block { fill: #A86000; }
+      .depot-mark { stroke: #A84A08; }
+      .depot-block { fill: #A84A08; }
     }
   </style>
   <rect class="depot-mark" x="2" y="2" width="28" height="28" rx="4" fill="none" stroke-width="2.5"/>
