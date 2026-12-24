@@ -2,7 +2,17 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { DepotConnection } from '../pairing/clientReconnect'
 import type { DirEntry } from '../transport/transferSession'
 import { formatBytes, formatDay, formatRate, nowMs } from '../format'
-import { isBig, markReceived, nextToReceive, useAutoReceive, wasReceived } from '../autoReceive'
+import {
+  forgetFile,
+  isBig,
+  isRemoved,
+  markReceived,
+  markRemoved,
+  nextToReceive,
+  unmarkRemoved,
+  useAutoReceive,
+  wasReceived,
+} from '../autoReceive'
 import { heldFor, keyFor, type HeldFile } from '../heldFiles'
 import { previewBlockedReason } from '../preview'
 import { CACHE_CLEARED_EVENT, clearAllCached, deleteCachedFile, listCachedFiles, putCachedFile } from '../storage/fileCache'
@@ -32,6 +42,17 @@ interface Outgoing {
 
 /** What a click wanted done with a file once it is here. */
 type Then = 'preview' | 'download' | 'keep'
+
+/** A fetch that failed, waiting to be tried again. */
+interface Retry {
+  entry: DirEntry
+  then: Then
+  tries: number
+  at: number
+}
+
+/** How long to leave it before each further try. After the last, it is said. */
+const RETRY_AFTER_MS = [2_000, 8_000, 20_000]
 
 /** Writes a held file to the machine, as clicking its DOWNLOAD link does. */
 function saveToDisk(file: HeldFile): void {
@@ -136,7 +157,10 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   /** Whether what earlier visits left in this browser has been read back. */
   const [restored, setRestored] = useState(false)
   const [autoReceive] = useAutoReceive()
-  /** Not tried again by itself until the page reconnects. */
+  const [retries, setRetries] = useState<Retry[]>([])
+  /** Marks live outside React; this redraws after changing one directly. */
+  const [, redraw] = useState(0)
+  /** Left alone by auto-receive: `retries` has it, or every try has failed. */
   const failedRef = useRef(new Set<string>())
   const [previewing, setPreviewing] = useState<string | null>(null)
   // The refusal dialog for a file too large to draw in a tab.
@@ -173,6 +197,15 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   /** The pause button of whatever is moving, each way. */
   const downPause = useRef<PauseSwitch | null>(null)
   const upPause = useRef<PauseSwitch | null>(null)
+
+  const rootsRef = useRef<DirEntry[]>([])
+  useEffect(() => {
+    // Only what was listed and no longer is: an empty listing on the way
+    // in says nothing about what was there last time.
+    const now = new Set(roots.map(keyFor))
+    for (const entry of rootsRef.current) if (entry.kind === 'file' && !now.has(keyFor(entry))) forgetFile(keyFor(entry))
+    rootsRef.current = roots
+  }, [roots])
 
   const urlsRef = useRef<string[]>([])
   /** Cleared before last time's files were read back: they are not to appear. */
@@ -308,7 +341,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   }, [refresh])
 
   const fetchFile = useCallback(
-    async (entry: DirEntry): Promise<HeldFile | null> => {
+    async (entry: DirEntry): Promise<HeldFile | Error> => {
       setPending(entry.handle)
       const startedAt = nowMs()
       setTransfer({ name: entry.name, bytesReceived: 0, bytesTotal: entry.size ?? 0, startedAt, updatedAt: startedAt, phase: 'preparing' })
@@ -374,6 +407,8 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
         receivedRef.current = [held, ...receivedRef.current.filter((f) => f.key !== key)]
         setReceived((prev) => [held, ...prev.filter((f) => f.key !== key)])
         markReceived(key)
+        unmarkRemoved(key)
+        failedRef.current.delete(key)
         log(
           persisted
             ? `${file.name} verified against the manifest and whole-file hash, and kept`
@@ -382,14 +417,13 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
         return held
       } catch (err) {
         failedRef.current.add(keyFor(entry))
-        onError(err instanceof Error ? err.message : String(err))
+        return err instanceof Error ? err : new Error(String(err))
       } finally {
         setTransfer(null)
         setPending(null)
       }
-      return null
     },
-    [session, log, onError],
+    [session, log],
   )
 
   /** True while a queue is running, including between two of its files. */
@@ -404,9 +438,21 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
    * already here. A file in hand is never asked for twice: re-fetching would
    * spend the phone's battery and both ends' data on bytes this browser has.
    */
-  const bring = async (entry: DirEntry, then: Then) => {
+  const bring = async (entry: DirEntry, then: Then, tries = 0) => {
+    setRetries((prev) => prev.filter((r) => r.entry.handle !== entry.handle))
     const file = heldFor(receivedRef.current, entry) ?? (await fetchFile(entry))
-    if (!file) return
+    if (file instanceof Error) {
+      // The pieces that did arrive are kept, so a further try carries on
+      // from there. One the phone no longer has is not worth another.
+      const wait = file.message === 'no such file' ? undefined : RETRY_AFTER_MS[tries]
+      if (wait === undefined) {
+        onError(`${entry.name}: ${file.message}`)
+        return
+      }
+      log(`${entry.name}: ${file.message} — trying again in ${wait / 1000}s`)
+      setRetries((prev) => [...prev, { entry, then, tries: tries + 1, at: nowMs() + wait }])
+      return
+    }
     if (then === 'preview') setPreviewing(file.key)
     if (then === 'download') saveToDisk(file)
   }
@@ -452,16 +498,24 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
             (key) => wasReceived(key) || failedRef.current.has(key),
           )
         : undefined
-    if (!wanted && !next) return
+    const retry = retries.reduce<Retry | undefined>((a, b) => (a && a.at <= b.at ? a : b), undefined)
+    if (!wanted && !next && !retry) return
+    const now = nowMs()
+    const retryFirst = !wanted && retry !== undefined && (!next || retry.at <= now)
     // Out of the effect itself, which must not set state as it runs.
-    const timer = setTimeout(() => {
-      if (wanted) {
-        setWanted(null)
-        void bring(wanted.entry, wanted.then)
-      } else if (next) {
-        void fetchFile(next)
-      }
-    }, 0)
+    const timer = setTimeout(
+      () => {
+        if (wanted) {
+          setWanted(null)
+          void bring(wanted.entry, wanted.then)
+        } else if (retryFirst) {
+          void bring(retry.entry, retry.then, retry.tries)
+        } else if (next) {
+          void bring(next, 'keep')
+        }
+      },
+      retryFirst ? Math.max(0, retry.at - now) : 0,
+    )
     return () => clearTimeout(timer)
   })
 
@@ -499,6 +553,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     setReceived((prev) => prev.filter((f) => f.key !== key))
     // Removed is not "not here yet": the phone may still be offering it.
     markReceived(key)
+    if (rootsRef.current.some((e) => keyFor(e) === key)) markRemoved(key)
     void deleteCachedFile(key)
   }
 
@@ -517,6 +572,11 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
       for (const file of receivedRef.current) {
         URL.revokeObjectURL(file.url)
         markReceived(file.key)
+      }
+      // Off the list as well, whatever the phone goes on offering. What
+      // has never come over stays: there is nothing of it here to clear.
+      for (const entry of rootsRef.current) {
+        if (entry.kind === 'file' && wasReceived(keyFor(entry))) markRemoved(keyFor(entry))
       }
       receivedRef.current = []
       setPreviewing(null)
@@ -539,7 +599,8 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     // Dropped first, so the fetch is not short-circuited by the very copy
     // it is meant to replace.
     setReceived((prev) => prev.filter((f) => f.key !== key))
-    await fetchFile(entry)
+    const again = await fetchFile(entry)
+    if (again instanceof Error) onError(again.message)
   }
 
   /**
@@ -645,7 +706,10 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
     }
   }
 
-  const rate = transfer?.phase === 'moving' ? transfer.rate : undefined
+  // A small file just loads, and its row says so. Only a large one takes
+  // long enough for its progress, and a way to pause it, to be worth the room.
+  const showsProgress = transfer !== null && isBig({ size: transfer.bytesTotal || undefined })
+  const rate = showsProgress && transfer.phase === 'moving' ? transfer.rate : undefined
 
   useEffect(() => {
     onRate(rate)
@@ -675,6 +739,33 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
   /** The phone's own inbox, where what is sent from here lands. */
   const inbox = destinations.find((d) => /\binbox\b/i.test(d.name))
   const inInbox = inbox !== undefined && trail[0]?.handle === inbox.handle
+
+  /*
+   * One list. At the top level that is what the phone is sending, then
+   * whatever else this browser still holds: from inside a folder, or no
+   * longer offered. The two used to be separate, which showed every file
+   * twice. The inbox is left to its own icon.
+   */
+  const atRoot = trail.length === 0
+  const listed = atRoot ? entries.filter((e) => e.handle !== inbox?.handle && !isRemoved(keyFor(e))) : entries
+  const removedHere = atRoot ? entries.filter((e) => e.kind === 'file' && isRemoved(keyFor(e))) : []
+  const rows: { entry: DirEntry; held?: HeldFile; busy: boolean }[] = listed.map((entry) => ({
+    entry,
+    held: heldFor(received, entry),
+    busy: pending === entry.handle,
+  }))
+  if (atRoot && !loading) {
+    for (const held of received) {
+      if (entries.some((e) => e.kind === 'file' && keyFor(e) === held.key)) continue
+      const { key, name, size, modifiedAt, mime } = held
+      rows.push({ entry: { handle: `held:${key}`, kind: 'file', name, size, modifiedAt, mime }, held, busy: false })
+    }
+  }
+
+  const showRemoved = () => {
+    for (const entry of removedHere) unmarkRemoved(keyFor(entry))
+    redraw((n) => n + 1)
+  }
 
   const previewFile = previewing === null ? undefined : received.find((f) => f.key === previewing)
 
@@ -762,6 +853,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
 
           {section === 'receive' ? (
             <>
+              <div className="crumbrow">
               <div className="crumb">
                 <button className="crumb-link" onClick={() => void open([])}>
                   {depotLabel.toUpperCase()}
@@ -779,6 +871,16 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                   </span>
                 ))}
               </div>
+              {received.length > 0 && (
+                <button
+                  className="received-clear"
+                  title="Forget every file held in this browser. The phone keeps its copies."
+                  onClick={clearReceived}
+                >
+                  CLEAR ALL
+                </button>
+              )}
+              </div>
 
               <div className={view === 'grid' ? 'ftable fgrid' : 'ftable'}>
                 {view === 'list' && (
@@ -789,25 +891,23 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                   </div>
                 )}
                 {loading && <div className="fr fr-note">Listing…</div>}
-                {!loading && entries.length === 0 && (
+                {!loading && rows.length === 0 && removedHere.length === 0 && (
                   <div className="fr fr-note">
-                    {trail.length === 0
-                      ? 'This Depot is not sharing anything yet. Choose a file on the phone.'
-                      : 'Empty.'}
+                    {atRoot ? 'Nothing here yet. Share a file on the phone and it shows up here.' : 'Empty.'}
                   </div>
                 )}
                 {!loading &&
-                  entries.map((entry) => {
-                    const held = heldFor(received, entry)
-                    const busy = pending === entry.handle
+                  rows.map(({ entry, held, busy }) => {
                     const big = isBig(entry)
                     const queued = wanted?.entry.handle === entry.handle
+                    const retrying = retries.some((r) => r.entry.handle === entry.handle)
                     const folder = entry.kind === 'dir'
+                    const show = () => (held ? previewHeld(held) : openFile(entry))
                     return (
                       <div key={entry.handle} className={busy ? 'fr fr-busy' : 'fr'}>
                         <button
                           className="fr-open"
-                          onClick={() => (folder ? void open([...trail, entry]) : openFile(entry))}
+                          onClick={() => (folder ? void open([...trail, entry]) : show())}
                           title={
                             folder
                               ? undefined
@@ -831,10 +931,11 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                           {folder ? null : held ? (
                             <>
                               {blockedReason(entry) === null && (
-                                <button className="received-act act-preview" onClick={() => openFile(entry)}>
+                                <button className="received-act act-preview" onClick={show}>
                                   PREVIEW
                                 </button>
                               )}
+                              {/* The only thing here that writes to the machine. */}
                               <a
                                 className="received-act download held"
                                 href={held.url}
@@ -843,7 +944,19 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                               >
                                 DOWNLOAD
                               </a>
+                              <button
+                                className="received-remove"
+                                title={`Forget ${held.name} in this browser`}
+                                aria-label={`Remove ${held.name}`}
+                                onClick={() => removeReceived(held.key)}
+                              >
+                                ✕
+                              </button>
                             </>
+                          ) : busy && !big ? (
+                            <span className="fr-loading" role="status">
+                              Loading…
+                            </span>
                           ) : (
                             <button
                               className="fr-fetch"
@@ -853,7 +966,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                                 big ? 'Bring it over and save it to this computer' : 'Bring it over without opening it'
                               }
                             >
-                              {busy ? 'RECEIVING' : queued ? 'NEXT' : big ? 'DOWNLOAD' : 'FETCH'}
+                              {busy ? 'RECEIVING' : queued ? 'NEXT' : retrying ? 'TRYING AGAIN' : big ? 'DOWNLOAD' : 'FETCH'}
                             </button>
                           )}
                         </div>
@@ -862,50 +975,14 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
                   })}
               </div>
 
-              {received.length > 0 && (
-                <div className="received">
-                  <div className="sl received-head">
-                    <span>RECEIVED · VERIFIED</span>
-                    <button
-                      className="received-clear"
-                      title="Forget every file held in this browser. The phone keeps its copies."
-                      onClick={clearReceived}
-                    >
-                      CLEAR ALL
-                    </button>
-                  </div>
-                  <div className={view === 'grid' ? 'received-list fgrid' : 'received-list'}>
-                    {received.map((file) => (
-                      <div key={file.key} className="received-row">
-                        <button className="received-name" title={file.name} onClick={() => previewHeld(file)}>
-                          <Thumb name={file.name} held={file} />
-                          <span className="fn">{file.name}</span>
-                        </button>
-                        <span className="received-size">{formatBytes(file.size)}</span>
-                        {blockedReason(file) === null && (
-                          <button className="received-act act-preview" onClick={() => previewHeld(file)}>
-                            PREVIEW
-                          </button>
-                        )}
-                        {/*
-                          The only thing here that writes to the machine.
-                          Everything above this line happens in the browser.
-                        */}
-                        <a className="received-act download" href={file.url} download={file.name}>
-                          DOWNLOAD
-                        </a>
-                        <button
-                          className="received-remove"
-                          title={`Forget ${file.name} in this browser`}
-                          aria-label={`Remove ${file.name}`}
-                          onClick={() => removeReceived(file.key)}
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+              {!loading && removedHere.length > 0 && (
+                <p className="removed-note">
+                  {removedHere.length === 1 ? '1 file you cleared is' : `${removedHere.length} files you cleared are`}{' '}
+                  still shared on the phone.{' '}
+                  <button className="removed-show" onClick={showRemoved}>
+                    Show {removedHere.length === 1 ? 'it' : 'them'}
+                  </button>
+                </p>
               )}
             </>
           ) : (
@@ -994,7 +1071,7 @@ export function FilesPanel({ session, depotLabel, onSettings, onError, log, onRa
           onRefetch={() => void refetch(previewFile.key)}
         />
       )}
-      {transfer && <TransferCard transfer={transfer} canPause={session.canPause} onPause={(p) => downPause.current?.set(p)} />}
+      {transfer && showsProgress && <TransferCard transfer={transfer} canPause={session.canPause} onPause={(p) => downPause.current?.set(p)} />}
       {uploading && <TransferCard
           transfer={uploading}
           direction="up"

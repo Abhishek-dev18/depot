@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { isBig, markReceived, nextToReceive, resetReceivedForTests, wasReceived } from './autoReceive'
+import { forgetFile, isBig, isRemoved, markReceived, markRemoved, nextToReceive, resetReceivedForTests, wasReceived } from './autoReceive'
 import { keyFor } from './heldFiles'
 import type { DirEntry } from './transport/transferSession'
 
@@ -33,4 +33,14 @@ describe('what arrives by itself', () => {
     expect(nextToReceive([a], never, wasReceived)).toBeUndefined()
     expect(nextToReceive([{ ...a, size: 11 }], never, wasReceived)?.size).toBe(11)
   })
+})
+
+it('treats a file as new once the phone has stopped offering it', () => {
+  const key = keyFor(file('a.jpg', 10))
+  markReceived(key)
+  markRemoved(key)
+  expect(isRemoved(key)).toBe(true)
+  forgetFile(key)
+  expect(isRemoved(key)).toBe(false)
+  expect(wasReceived(key)).toBe(false)
 })

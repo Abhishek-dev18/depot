@@ -33,6 +33,55 @@ export function nextToReceive(
   })
 }
 
+/** Facts about files, kept between visits. */
+interface Marks {
+  has: (key: string) => boolean
+  add: (key: string) => void
+  remove: (key: string) => void
+  forgetForTests: () => void
+}
+
+const REMEMBERED = 2000
+
+/** Kept as hashes, so clearing the files does not leave their names behind. */
+function marks(storageKey: string): Marks {
+  let held: Set<string> | null = null
+  const load = (): Set<string> => {
+    if (held) return held
+    try {
+      const stored: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '[]')
+      held = new Set(Array.isArray(stored) ? stored.filter((h) => typeof h === 'string') : [])
+    } catch {
+      held = new Set()
+    }
+    return held
+  }
+  const save = (all: Set<string>) => {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify([...all]))
+    } catch {
+      // Remembered for this page only.
+    }
+  }
+  return {
+    has: (key) => load().has(hash(key)),
+    add: (key) => {
+      const all = load()
+      all.add(hash(key))
+      // A Set keeps insertion order, so this forgets the oldest.
+      while (all.size > REMEMBERED) all.delete(all.values().next().value as string)
+      save(all)
+    },
+    remove: (key) => {
+      const all = load()
+      if (all.delete(hash(key))) save(all)
+    },
+    forgetForTests: () => {
+      held = null
+    },
+  }
+}
+
 /*
  * What has already come over by itself once.
  *
@@ -40,39 +89,24 @@ export function nextToReceive(
  * it here, clearing the lot, and the store dropping its oldest to make room.
  * In each case the phone may still be offering it, and without this the
  * next listing would fetch it straight back.
- *
- * Kept as hashes, so clearing the files does not leave their names behind.
  */
-const RECEIVED_KEY = 'depot:auto-received'
-const REMEMBERED = 2000
+const received = marks('depot:auto-received')
+export const wasReceived = received.has
+export const markReceived = received.add
 
-let receivedOnce: Set<string> | null = null
+/*
+ * What was removed here while the phone goes on offering it. It is left
+ * out of the list, or removing it would look as though nothing happened.
+ */
+const removed = marks('depot:removed')
+export const isRemoved = removed.has
+export const markRemoved = removed.add
+export const unmarkRemoved = removed.remove
 
-function load(): Set<string> {
-  if (receivedOnce) return receivedOnce
-  try {
-    const stored: unknown = JSON.parse(localStorage.getItem(RECEIVED_KEY) ?? '[]')
-    receivedOnce = new Set(Array.isArray(stored) ? stored.filter((h) => typeof h === 'string') : [])
-  } catch {
-    receivedOnce = new Set()
-  }
-  return receivedOnce
-}
-
-export function wasReceived(key: string): boolean {
-  return load().has(hash(key))
-}
-
-export function markReceived(key: string): void {
-  const seen = load()
-  seen.add(hash(key))
-  // A Set keeps insertion order, so this forgets the oldest.
-  while (seen.size > REMEMBERED) seen.delete(seen.values().next().value as string)
-  try {
-    localStorage.setItem(RECEIVED_KEY, JSON.stringify([...seen]))
-  } catch {
-    // Remembered for this page only.
-  }
+/** The phone stopped offering it, so offering it again is sending it anew. */
+export function forgetFile(key: string): void {
+  received.remove(key)
+  removed.remove(key)
 }
 
 /** cyrb53. Not for security, only to avoid storing the name itself. */
@@ -90,7 +124,8 @@ function hash(text: string): string {
 }
 
 export function resetReceivedForTests(): void {
-  receivedOnce = null
+  received.forgetForTests()
+  removed.forgetForTests()
 }
 
 // --- The switch ---

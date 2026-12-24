@@ -70,6 +70,7 @@ writeFileSync('/tmp/two.txt', 'second of several\n'.repeat(80))
 writeFileSync('/tmp/upload.txt', 'sent from the browser to the phone\n'.repeat(120))
 writeFileSync('/tmp/fetchonly.txt', 'fetched without opening\n'.repeat(50))
 // Over MAX_PREVIEW_SIZE, so the preview must refuse before it starts.
+writeFileSync('/tmp/send-again.txt', 'second time lucky\n'.repeat(60))
 writeFileSync('/tmp/notes.zip', zipOf({ 'docs/hello.txt': 'hello from inside', 'more.txt': 'x'.repeat(5000) }))
 writeFileSync('/tmp/huge.txt', 'x'.repeat(52_000_000))
 writeFileSync('/tmp/broken.jpg', 'not an image at all, just text pretending\n'.repeat(20))
@@ -182,8 +183,8 @@ log(`client reconnected unaided in ${Date.now() - noticedAt}ms`)
 const emptyRows = await shared().count()
 const inboxRows = await client.locator('.fr:not(.fr-note)').filter({ hasText: 'Inbox' }).count()
 log(
-  `before anything is shared: ${emptyRows} file(s), ${inboxRows} inbox`,
-  emptyRows === 0 && inboxRows === 1 ? '✓ only the place uploads go' : '✗ UNEXPECTED LISTING',
+  `before anything is shared: ${emptyRows} file(s), ${inboxRows} inbox in the list`,
+  emptyRows === 0 && inboxRows === 0 ? '✓ the inbox has its own icon' : '✗ UNEXPECTED LISTING',
 )
 
 // --- "check again now" must actually check ---------------------------
@@ -227,8 +228,8 @@ await client.screenshot({ path: '/tmp/client-files.png' })
 
 // --- a sent file arrives by itself -----------------------------------
 // Nothing is clicked here. Picking a file on the phone is sending it.
-await client.waitForSelector('.received-row', { timeout: 40000 })
-log('received with no click:', (await client.locator('.received-row').first().innerText()).replace(/\s+/g, ' '),
+await client.waitForSelector('.fr:has(.held)', { timeout: 40000 })
+log('received with no click:', (await client.locator('.fr:has(.held)').first().innerText()).replace(/\s+/g, ' '),
   (await client.locator('.pv').count()) === 0 ? '✓ and nothing opened over the page' : '✗ OPENED ITSELF')
 await client.screenshot({ path: '/tmp/client-received.png' })
 
@@ -268,7 +269,7 @@ await client.waitForFunction(
   null,
   { timeout: 20000 },
 )
-await client.waitForSelector('.fr .held', { timeout: 40000 })
+await client.waitForSelector('.fr:has-text("sample.png") .held', { timeout: 40000 })
 const afterPng = await fetches()
 log(`png arrived (${before} -> ${afterPng})`, afterPng === before + 1 ? '✓ went over the wire once' : '✗ SERVED STALE BYTES')
 
@@ -288,8 +289,8 @@ await client.keyboard.press('Escape')
 // same bytes had to come over the phone's data a second time.
 const fetchesBeforeReload = await fetches()
 await client.reload({ waitUntil: 'networkidle' })
-await client.waitForSelector('.received-row', { timeout: 45000 })
-const survived = await client.locator('.received-row').allInnerTexts()
+await client.waitForSelector('.fr:has(.held)', { timeout: 45000 })
+const survived = await client.locator('.fr:has(.held)').allInnerTexts()
 log('after reload, RECEIVED holds:', JSON.stringify(survived.map((t) => t.split('\n')[0])))
 await client.waitForSelector('.ftable', { timeout: 45000 })
 await client.waitForSelector('.fr .held', { timeout: 20000 })
@@ -346,16 +347,16 @@ await client.waitForFunction(
 const beforeFetch = await fetches()
 await client.waitForTimeout(1500)
 log('auto-receive off: nothing comes over by itself',
-  (await client.locator('.fr .held').count()) === 0 && (await fetches()) === beforeFetch ? '✓' : '✗ FETCHED ANYWAY')
+  (await client.locator('.fr:has(.held)').filter({ hasText: 'fetchonly' }).count()) === 0 && (await fetches()) === beforeFetch ? '✓' : '✗ FETCHED ANYWAY')
 await shared().locator('.fr-fetch').first().click()
-await client.waitForSelector('.fr .held', { timeout: 40000 })
+await client.waitForSelector('.fr:has-text("fetchonly") .held', { timeout: 40000 })
 const openedByFetch = await client.locator('.pv').count()
 log(
   `FETCH: fetches ${beforeFetch} -> ${await fetches()}, preview open = ${openedByFetch}`,
   openedByFetch === 0 ? '✓ brought it over without opening it' : '✗ OPENED A PREVIEW',
 )
 
-const row = client.locator('.received-row').filter({ hasText: 'fetchonly.txt' })
+const row = client.locator('.fr:has(.held)').filter({ hasText: 'fetchonly.txt' })
 const verbs = await row.locator('.received-act').allInnerTexts()
 log('verbs on the received row:', JSON.stringify(verbs),
   verbs.join(',') === 'PREVIEW,DOWNLOAD' ? '✓' : '✗ WRONG ACTIONS')
@@ -375,11 +376,43 @@ const beforeRemove = await fetches()
 await row.locator('.received-remove').click()
 await client.waitForTimeout(1500)
 log('removed a file the phone still offers:',
-  (await row.count()) === 0 && (await fetches()) === beforeRemove && (await shared().locator('.fr-fetch').innerText()) === 'FETCH'
-    ? '✓ stays gone, and can still be asked for'
+  (await row.count()) === 0 && (await fetches()) === beforeRemove && (await shared().filter({ hasText: 'fetchonly' }).count()) === 0
+    ? '✓ stays gone'
     : '✗ CAME BACK')
 
+await client.screenshot({ path: '/tmp/client-removed.png' })
+await client.locator('.removed-show').click()
+log('and can be shown again:', (await shared().locator('.fr-fetch').innerText()) === 'FETCH' ? '✓' : '✗')
+
+// --- a fetch that fails is tried again, with nobody asked -------------
+await client.evaluate(() => {
+  const put = IDBObjectStore.prototype.put
+  let failures = 2
+  IDBObjectStore.prototype.put = function (value, key) {
+    if (failures > 0 && String(key).startsWith('chunk:')) {
+      failures--
+      throw new Error('pretend the disk hiccupped')
+    }
+    return put.call(this, value, key)
+  }
+})
+await client.evaluate(() => {
+  window.__bars = 0
+  new MutationObserver((all) => {
+    for (const m of all) for (const n of m.addedNodes) if (n.nodeType === 1 && (n.matches('.xfer') || n.querySelector('.xfer'))) window.__bars++
+  }).observe(document.body, { childList: true, subtree: true })
+})
+await offerOnly('/tmp/send-again.txt')
+await client.waitForSelector('.fr-fetch:text("TRYING AGAIN")', { timeout: 20000 })
+await client.waitForSelector('.fr:has-text("send-again.txt") .held', { timeout: 40000 })
+const tries = await client.locator('.log-line', { hasText: 'trying again in' }).count()
+log(`failed ${tries} times, then arrived by itself`, tries === 2 && (await client.locator('.error, .banner-error').count()) === 0 ? '✓' : '✗')
+const twice = await client.locator('.fn').allInnerTexts()
+log('each file is listed once:', JSON.stringify(twice), new Set(twice).size === twice.length ? '✓' : '✗ TWICE')
+log('no progress bar for small files:', (await client.evaluate(() => window.__bars)) === 0 ? '✓' : '✗ SHOWN')
+
 // --- too big: waits to be asked, says why, and saves in one click -----
+const beforeHuge = await fetches()
 await offerOnly('/tmp/huge.txt')
 await client.waitForFunction(
   () => [...document.querySelectorAll('.fr:not(.fr-note) .fn')].some((n) => n.textContent === 'huge.txt'),
@@ -388,7 +421,7 @@ await client.waitForFunction(
 )
 await client.waitForTimeout(1500)
 log('a 52 MB file:',
-  (await fetches()) === beforeRemove && (await shared().locator('.fr-fetch').innerText()) === 'DOWNLOAD'
+  (await fetches()) === beforeHuge && (await shared().locator('.fr-fetch').innerText()) === 'DOWNLOAD'
     ? '✓ not brought over, offers DOWNLOAD'
     : '✗ BROUGHT OVER UNASKED')
 await shared().locator('.fr-open').first().click()
@@ -433,12 +466,12 @@ await client.screenshot({ path: '/tmp/client-paused.png' })
 if ((await client.locator('.received-clear').count()) === 0) throw new Error('nothing to clear')
 await client.click('.received-clear')
 await client.waitForTimeout(100)
-log('CLEAR ALL during a download:', (await client.locator('.received-row').count()) === 0 ? '✓ emptied at once' : '✗ STILL LISTED')
+log('CLEAR ALL during a download:', (await client.locator('.fr:has(.held)').count()) === 0 ? '✓ emptied at once' : '✗ STILL LISTED')
 await client.locator('.xpause').click()
 const onDisk = await saved
 log('one click saved it:', onDisk.suggestedFilename(), statSync(await onDisk.path()).size,
   statSync(await onDisk.path()).size === 52_000_000 ? '✓ whole' : '✗ WRONG SIZE')
-const bigActs = await client.locator('.received-row').filter({ hasText: 'huge.txt' }).locator('.received-act').allInnerTexts()
+const bigActs = await client.locator('.fr:has(.held)').filter({ hasText: 'huge.txt' }).locator('.received-act').allInnerTexts()
 log('its actions once here:', JSON.stringify(bigActs), bigActs.join() === 'DOWNLOAD' ? '✓ no preview offered' : '✗')
 
 const popup = await client.evaluate(() => window.__popup)
@@ -648,7 +681,9 @@ await client.locator('.fr-open').filter({ hasText: 'one.txt' }).first().click()
 await client.waitForSelector('.pv', { timeout: 40000 })
 await client.keyboard.press('Escape')
 await client.waitForSelector('.pv', { state: 'detached', timeout: 5000 })
-const fetchesAfterFirst = await fetches()
+// Of this file: another may be arriving by itself meanwhile.
+const oneFetches = () => client.locator('.log-line', { hasText: 'one.txt verified against' }).count()
+const fetchesAfterFirst = await oneFetches()
 
 await depot.locator('input[type=file]').setInputFiles('/tmp/sample.pdf')
 await client.waitForFunction(
@@ -666,18 +701,14 @@ log('after adding a third file, one.txt is still marked HELD:', stillHeld, still
 // And opening it again costs nothing, which is the point of that.
 await client.locator('.fr-open').filter({ hasText: 'one.txt' }).first().click()
 await client.waitForSelector('.pv', { timeout: 15000 })
-log(`reopened it: fetches ${fetchesAfterFirst} -> ${await fetches()}`,
-  (await fetches()) === fetchesAfterFirst ? '✓ nothing re-downloaded' : '✗ FETCHED AGAIN')
+log(`reopened it: fetches ${fetchesAfterFirst} -> ${await oneFetches()}`,
+  (await oneFetches()) === fetchesAfterFirst ? '✓ nothing re-downloaded' : '✗ FETCHED AGAIN')
 await client.keyboard.press('Escape')
 await client.waitForSelector('.pv', { state: 'detached', timeout: 5000 })
 
 // Removing one leaves the others.
 await depot.locator('.offer-list .linkish').first().click()
-await client.waitForFunction(
-  () => [...document.querySelectorAll('.fr:not(.fr-note) .fn')].every((n) => n.textContent !== 'one.txt'),
-  null,
-  { timeout: 20000 },
-)
+await client.waitForTimeout(1500) // it stays listed: this browser still has it
 const remaining = await client.evaluate(() =>
   [...document.querySelectorAll('.fr:not(.fr-note) .fn')].map((n) => n.textContent),
 )
@@ -756,17 +787,17 @@ log('light theme: ✓ applied (screenshot /tmp/client-light.png)')
 await client.click('.wnav-theme') // light -> dark
 await client.click('.wnav-theme') // dark -> system, as it started
 
-const heldBefore = await client.locator(".received-row").count()
+const heldBefore = await client.locator(".fr:has(.held)").count()
 if (heldBefore < 2) throw new Error(`expected at least two received files to clear, found ${heldBefore}`)
-await client.locator('.received-row').first().locator('.received-remove').click()
-await client.waitForFunction((n) => document.querySelectorAll('.received-row').length === n - 1, heldBefore)
+await client.locator('.fr:has(.held)').first().locator('.received-remove').click()
+await client.waitForFunction((n) => document.querySelectorAll('.fr:has(.held)').length === n - 1, heldBefore)
 log(`removing one received file: ${heldBefore} -> ${heldBefore - 1} ✓`)
 
 await client.click('.received-clear')
-await client.waitForFunction(() => document.querySelectorAll('.received-row').length === 0)
+await client.waitForFunction(() => document.querySelectorAll('.fr:has(.held)').length === 0)
 await client.reload()
 await client.waitForTimeout(2500)
-const afterReload = await client.locator('.received-row').count()
+const afterReload = await client.locator('.fr:has(.held)').count()
 if (afterReload !== 0) throw new Error(`${afterReload} file(s) came back after CLEAR ALL and a reload`)
 log('CLEAR ALL: list emptied, and nothing came back after a reload ✓')
 
@@ -803,7 +834,7 @@ const grid = await client.evaluate(() => {
     gapLeft: Math.round(t.left - m.getBoundingClientRect().left),
   }
 })
-log('grid view:', JSON.stringify(grid), grid.tiles === 5 && grid.picture && grid.words && grid.gapRight === grid.gapLeft ? '✓' : '✗')
+log('grid view:', JSON.stringify(grid), grid.tiles === 4 && grid.picture && grid.words && grid.gapRight === grid.gapLeft ? '✓' : '✗')
 await client.screenshot({ path: '/tmp/client-grid.png' })
 await client.locator('.fr-open').filter({ hasText: 'notes.zip' }).click()
 await client.waitForSelector('.pv-text', { timeout: 10000 })
@@ -818,14 +849,13 @@ await client.reload()
 await client.waitForSelector('.ftable', { timeout: 30000 })
 log('grid is remembered after a reload', (await client.locator('.ftable.fgrid').count()) === 1 ? '✓' : '✗')
 await client.locator('.vp', { hasText: 'List' }).click()
-await client.waitForFunction(() => document.querySelectorAll('.fr:not(.fr-note)').length === 5, null, { timeout: 30000 })
+await client.waitForFunction(() => document.querySelectorAll('.fr:not(.fr-note)').length === 4, null, { timeout: 30000 })
 
 log('side panel:', JSON.stringify(await client.locator('.side button').evaluateAll((b) => b.map((x) => x.title))))
 await client.screenshot({ path: '/tmp/client-rail.png' })
 await client.setViewportSize({ width: 390, height: 780 })
 await client.screenshot({ path: '/tmp/client-narrow.png' })
 const names = await client.locator('.fr .fn').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().width)))
-names.push(...(await client.locator('.received-name .fn').evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().width)))))
 if (names.length === 0 || names.some((w) => w < 20)) throw new Error(`file names are squeezed out on a narrow screen: ${names}`)
 log('names still readable on a narrow screen ✓')
 
